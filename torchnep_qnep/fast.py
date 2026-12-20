@@ -15,6 +15,35 @@ from torchnep import ops
 from .model import K_C_SP
 
 
+def _center_path(model):
+    # A warp can keep all the harmonic components and their directional
+    # derivatives in one shared tile for common low-order descriptors.
+    return model.num_lm <= 32 and model.n_max_angular < 8
+
+
+class _EdgeIndex:
+    """Map each atom to both ends of all its incident directed pairs."""
+
+    def __init__(self, pairs, n, atoms):
+        self.rows = pairs.starts.new_zeros(n, atoms + 1)
+        self.index = pairs.starts.new_empty(2 * pairs.stride)
+
+    def fill(self, pairs, frame, start, end):
+        # Both sorted pair tables preserve frame order. Nonnegative indices
+        # are outgoing edges, bitwise complements are incoming edges.
+        # This also handles periodic self images and repeated neighbours.
+        atoms = self.rows.shape[1] - 1
+        lo, hi = pairs.offset[start], pairs.offset[end]
+        if hi == lo:
+            return
+        key = (pairs.pair[:2, lo:hi] + frame.int() * atoms).flatten()
+        local = torch.arange(hi - lo, device=key.device, dtype=torch.int32)
+        local -= pairs.starts[frame + start] - lo
+        self.index[2 * lo : 2 * hi] = torch.cat((local, ~local))[key.argsort(stable=True)]
+        counts = torch.bincount(key, minlength=(end - start) * atoms)
+        self.rows[start:end, 1:] = counts.view(end - start, atoms).cumsum(1)
+
+
 class _RadialGeometry:
     def __init__(self, cache, store):
         self.a = cache.atoms
@@ -27,6 +56,7 @@ class _RadialGeometry:
         dev = cache.device
         self.starts = torch.as_tensor(self.offset, dtype=torch.int32, device=dev)
         self.pair = torch.empty(3, self.stride, device=dev, dtype=torch.int32)
+        self.edges = _EdgeIndex(self, store.n, cache.atoms) if _center_path(cache.model) else None
         self.geo = torch.empty(self.kr + 3, self.stride, device=dev, dtype=torch.float32)
         self.rows = self.pair.new_zeros(store.n, self.a * self.nt + 1)
         self.deriv = self.geo.new_empty(self.stride, self.kr)
@@ -41,6 +71,8 @@ class _RadialGeometry:
         group = (frame * self.a + i - base) * self.nt + t
         perm = group.argsort(stable=True)
         self.pair[:, rows] = torch.stack((i - base, j - base, t))[:, perm]
+        if self.edges is not None:
+            self.edges.fill(self, batch["struct_idx"][i][perm], start, end)
         deriv = (batch["fkp_rad"] * batch["d12inv_rad"][:, None])[perm]
         self.deriv[rows] = deriv
         self.geo[:, rows] = torch.cat((batch["rij_rad"][perm], deriv), 1).T
@@ -70,7 +102,7 @@ class _RadialGeometry:
         )
         return dc
 
-    def pair_op(self, ids, wc, f, v, db):
+    def pair_op(self, ids, wc, f, v, db, *, per_edge=False):
         self.run(
             "radial_pairs",
             self.capacity,
@@ -85,6 +117,7 @@ class _RadialGeometry:
             v,
             db,
             self.capacity,
+            int(per_edge),
         )
 
 
@@ -148,16 +181,20 @@ class _AngularGeometry:
         self.stride = int(self.offset[-1])
         dev = store.device
         self.starts = torch.as_tensor(self.offset, dtype=torch.int32, device=dev)
-        self.harmonics = torch.empty(self.stride, lm, device=dev, dtype=torch.float32)
+        self.harmonics = None
         self.rows = torch.zeros(store.n, cache.atoms + 1, device=dev, dtype=torch.int32)
         self.order = torch.empty(self.stride, dtype=torch.int32, device=dev)
         tile_count = self.capacity // 128 + cache.model.num_types**2
         self.tiles = torch.zeros(store.n, tile_count, 2, dtype=torch.int32, device=dev)
         self.pair = torch.empty(3, self.stride, device=dev, dtype=torch.int32)
-        columns = 2 * width + 7 + lm
+        self.edges = _EdgeIndex(self, store.n, cache.atoms) if _center_path(cache.model) else None
+        columns = 2 * width + 4 + (lm if lm > 32 else 0)
         self.geo = torch.empty(columns, self.stride, device=dev, dtype=torch.float32)
+        self.xyz = self.geo[2 * width :]
+        if lm > 32:
+            self.harmonics = self.geo.new_empty(self.stride, lm)
 
-    def fill(self, batch, start, end, atom_base, zbl=None):
+    def fill(self, batch, start, end, atom_base):
         def get(name):
             return batch[name + "_ang"]
 
@@ -188,17 +225,21 @@ class _AngularGeometry:
             1,
         ).int()
         self.pair[:, rows] = torch.stack((i - base, j - base, t))[:, perm]
+        if self.edges is not None:
+            self.edges.fill(self, batch["struct_idx"][i][perm], start, end)
         rij, inv = get("rij"), get("d12inv")
         cols = [get("fk"), get("fkp"), rij, inv[:, None]]
-        cols.extend([batch["blm"], zbl])
+        if self.lm > 32:
+            cols.append(batch["blm"])
         slot = batch["struct_idx"][i] * self.atoms + i - base
         count = torch.bincount(slot, minlength=(end - start) * self.atoms)
         self.rows[start:end, 1:] = count.view(end - start, -1).cumsum(1)
-        # sum_ang walks neighbors in center-atom order. Cache a second
-        # layout for coalesced harmonic loads and map back to pair
-        # order for the trainable radial factors g and g-prime.
+        # sum_ang walks neighbors in center order. Map each neighbor
+        # back to the type-sorted pair table and cache both harmonic
+        # layouts only when the expansion is too large for registers.
         by_atom = i.argsort(stable=True)
-        self.harmonics[rows] = batch["blm"][by_atom]
+        if self.harmonics is not None:
+            self.harmonics[rows] = batch["blm"][by_atom]
         frame_start = self.starts[batch["struct_idx"][i] + start] - self.offset[start]
         self.order[rows] = perm.argsort()[by_atom] - frame_start[by_atom]
         self.geo[:, rows] = torch.cat(cols, 1)[perm].T
@@ -212,11 +253,12 @@ class _AngularGeometry:
             self.starts,
             self.rows,
             self.order,
-            self.harmonics,
+            self.xyz if self.harmonics is None else self.harmonics,
             g,
             direction,
             result,
             self.capacity,
+            self.stride,
         )
 
     def launch(self, name, ids, *args, compact=False):
@@ -459,9 +501,12 @@ def _geometry_ranges(store):
     limit = max(1, min(256, 16384 // int(store._nat.max())))
     start = 0
     while start < store.n:
-        end = min(start + limit, store.n,
-                  int(radial.searchsorted(radial[start] + 131072, side="right")) - 1,
-                  int(angular.searchsorted(angular[start] + 65536, side="right")) - 1)
+        end = min(
+            start + limit,
+            store.n,
+            int(radial.searchsorted(radial[start] + 131072, side="right")) - 1,
+            int(angular.searchsorted(angular[start] + 65536, side="right")) - 1,
+        )
         end = max(start + 1, end)
         yield start, end
         start = end
@@ -482,6 +527,12 @@ class Geometry:
         )
         self.nat = store._nat_t.to(dev, torch.int32)
         self.zbl = torch.zeros(store.n, a, device=dev, dtype=torch.float32)
+        # ZBL depends only on the geometry. Reduce its pair derivatives once
+        # and reuse the per-atom force and per-frame virial in every epoch.
+        self.zbl_force = self.zbl_virial = None
+        if model.zbl is not None:
+            self.zbl_force = self.zbl.new_zeros(store.n, a, 3)
+            self.zbl_virial = self.zbl.new_zeros(store.n, 9)
         for start, end in _geometry_ranges(store):
             batch = store.collate(list(range(start, end)))
             base = batch["struct_offsets"]
@@ -501,10 +552,15 @@ class Geometry:
                     phi_tab=model.zbl_phi_pair if model.zbl_flexible is not None else None,
                 )
                 sid = batch["struct_idx"][i]
-                self.zbl[start:end].view(-1).scatter_add_(0, sid * a + i - base[sid], e)
-            else:
-                dz = torch.zeros_like(batch["rij_ang"])
-            self.ang.fill(batch, start, end, base, dz)
+                offset = sid * a - base[sid]
+                self.zbl[start:end].view(-1).scatter_add_(0, offset + i, e)
+                force = self.zbl_force[start:end].view(-1, 3)
+                force.index_add_(0, offset + i, dz)
+                force.index_add_(0, offset + batch["pair_j_ang"], dz, alpha=-1)
+
+                virial = batch["rij_ang"][:, :, None] * dz[:, None, :]
+                self.zbl_virial[start:end].index_add_(0, sid, virial.view(-1, 9), alpha=-1)
+            self.ang.fill(batch, start, end, base)
 
         def padded(t, value=0):
             return torch.nn.utils.rnn.pad_sequence(
@@ -672,11 +728,15 @@ class Geometry:
         fr, vr = _RadialForces.apply(cr, rad, ids, self.rad, virial)
         fa, va = _Forces.apply(w, ga, ids, self.ang, virial)
         force = (fr + fa).view(len(ids), self.atoms, 3)
+        if self.zbl_force is not None:
+            force = force + self.zbl_force.index_select(0, ids)
         if m.charge_mode:
             force = force + fe
         vs = None
         if virial:
             vs = vr + va.view(len(ids), self.atoms, 9).sum(1)
+            if self.zbl_virial is not None:
+                vs = vs + self.zbl_virial.index_select(0, ids)
             if m.charge_mode:
                 vs = vs + ve.index_select(1, self.full)
         ref = m.energy_reference[self.types.index_select(0, ids)]
@@ -735,12 +795,15 @@ def cache_bytes(model, store, batch_size):
     fields = [
         pr * (6 + 2 * kr),
         store.n * int(store._nat.max()) * model.num_types * (kr + 1),
-        pa * (11 + 2 * ka + 2 * model.num_lm),
+        pa * (8 + 2 * ka + (2 * model.num_lm if model.num_lm > 32 else 0)),
         matrix,
+        store.n * (3 * int(store._nat.max()) + 9) * int(model.zbl is not None),
         store.n * int(store._nat.max()) * (16 + 2 * model.num_types),
         store.n * 2 * (model.num_types**2 + int(store._nang.max()) // 128),
         store.n * 3 * (int(store._nat.max()) // 16 + model.num_types),
     ]
+    if _center_path(model):
+        fields.extend((2 * pr, 2 * pa, 2 * store.n * (int(store._nat.max()) + 1)))
     words = sum(fields)
     # Keep kernel indexing signed int32, including the padded workspaces.
     peak = batch_size * int(store._nat.max())
@@ -755,6 +818,8 @@ def cache_bytes(model, store, batch_size):
         )
         + model.num_types**2 * (nr * kr + na * ka)
     )
+    if _center_path(model):
+        scratch += 4 * batch_size * (int(store._nrad.max()) + int(store._nang.max()))
     if max(fields) >= 2**31 or scratch >= 2**31 or batch_size > 65535:
         raise ValueError("geometry or scratch exceeds CUDA indexing limits")
     return 4 * (words + scratch)
@@ -906,6 +971,12 @@ class StepGraph:
         # Bound this loop and retain autograd for partially frozen models.
         supported = size <= 64 and len(self.params) == 3 + cache.model.num_types * 3
         self.packed = PackedStep(cache, lambdas, type_weight) if supported else None
+        # The packed graph can read the entire shuffled epoch directly.
+        # Reserve one extra padded row and two integers for cursor and end.
+        self.order = None
+        if self.packed is not None:
+            self.order = self.ids.new_zeros(2 + cache.nat.numel() + size)
+            self.packed.order = self.order
         self.accumulate = self.packed is not None and self.optimizer is not None
         if self.accumulate:
             self.stats = self.active.new_zeros(len(STAT_NAMES))
@@ -1041,7 +1112,7 @@ class StepGraph:
             # Training passes a flat permutation. Only its tail needs padding.
             order = chunks
             plan = np.empty(((len(order) + size - 1) // size, size), dtype=np.int32)
-            plan.ravel()[:len(order)] = order
+            plan.ravel()[: len(order)] = order
             tail = len(order) % size
             partial = {}
             if tail:
@@ -1052,14 +1123,23 @@ class StepGraph:
             plan = np.empty((len(chunks), size), dtype=np.int32)
             partial = {}
             for i, (row, chunk) in enumerate(zip(plan, chunks)):
-                row[:len(chunk)] = chunk
+                row[: len(chunk)] = chunk
                 if len(chunk) < size:
-                    row[len(chunk):] = chunk[0]
+                    row[len(chunk) :] = chunk[0]
                     partial[i] = len(chunk)
-        batches = torch.from_numpy(plan).to(self.ids.device, non_blocking=True)
+        # A caller may also supply more rows than fit in the cached plan.
+        if self.order is not None and 2 + plan.size <= self.order.numel():
+            data = np.empty(2 + plan.size, dtype=np.int32)
+            data[:2] = 2, data.size
+            data[2:] = plan.ravel()
+            self.order[: data.size].copy_(torch.from_numpy(data), non_blocking=True)
+            batches = None
+        else:
+            batches = torch.from_numpy(plan).to(self.ids.device, non_blocking=True).unbind()
         self.active.fill_(1)
-        for i, row in enumerate(batches.unbind()):
-            self.ids.copy_(row)
+        for i in range(len(plan)):
+            if batches is not None:
+                self.ids.copy_(batches[i])
             used = partial.get(i, size)
             if used < size:
                 self.active[used:].zero_()
@@ -1177,8 +1257,9 @@ def _predict_full_groups(cache, groups, lambdas, tw, outputs):
             captured = []
             graph.capture_begin()
             try:
-                _, stats = objective(cache, ids, active, lambdas, tw, training=False,
-                                     outputs=captured)
+                _, stats = objective(
+                    cache, ids, active, lambdas, tw, training=False, outputs=captured
+                )
             finally:
                 graph.capture_end()
         torch.cuda.current_stream().wait_stream(stream)

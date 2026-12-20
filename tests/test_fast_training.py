@@ -170,6 +170,26 @@ def test_cached_properties_gradients_and_replay(mode, fused):
         expected = evaluate(cache, 4, changed, tw)
         assert validate(changed) == pytest.approx(expected, rel=2e-5, abs=1e-6)
 
+    # Compare multiple replays (including the partial final row) to the
+    # eager statistics at frozen weights, then repeat with a longer plan.
+    if mode == 0 and fused:
+        optim.param_groups[0]["lr"] = 0.0
+        for order in ([2, 0, 4, 1, 3], [3, 0, 1, 4, 1, 2, 3, 2, 4, 0]):
+            with torch.no_grad():
+                rows = []
+                for i in range(0, len(order), 4):
+                    ids = torch.tensor(order[i : i + 4], device=dev, dtype=torch.int32)
+                    _, stats = objective(
+                        cache, ids, torch.ones_like(ids, dtype=torch.float), weights, tw
+                    )
+                    rows.append(stats)
+            totals, bad = graph.epoch(np.asarray(order), optim)
+            assert not bad
+            torch.testing.assert_close(
+                torch.stack(list(totals.values())), sum(rows), atol=1e-5, rtol=2e-5
+            )
+        optim.param_groups[0]["lr"] = 0.0002
+
     # Changing stages must preserve the bias gradient used in clipping.
     carry = model.b1.grad.clone()
     del graph
@@ -245,9 +265,12 @@ def test_geometry_ranges_cover_dense_and_sparse_frames():
     from types import SimpleNamespace
     from torchnep_qnep.fast import _geometry_ranges
 
-    store = SimpleNamespace(n=6, _nat=np.array([50, 50, 50, 50, 50, 50]),
-                            _nrad=np.array([1, 200000, 60000, 70000, 1000, 1000]),
-                            _nang=np.array([1, 80000, 30000, 35000, 1000, 1000]))
+    store = SimpleNamespace(
+        n=6,
+        _nat=np.array([50, 50, 50, 50, 50, 50]),
+        _nrad=np.array([1, 200000, 60000, 70000, 1000, 1000]),
+        _nang=np.array([1, 80000, 30000, 35000, 1000, 1000]),
+    )
     assert list(_geometry_ranges(store)) == [(0, 1), (1, 2), (2, 4), (4, 6)]
 
 
@@ -265,7 +288,7 @@ def test_export_graph_preserves_order_and_tail(mode):
     model = QNEPModel(cfg).to(dev).float()
     model.q_scaler.fill_(0.3)
     cache, _ = prepare(model, store, None, 4)
-    weights = dict(lambda_e=1., lambda_f=1., lambda_v=0.1, lambda_q=0.1)
+    weights = dict(lambda_e=1.0, lambda_f=1.0, lambda_v=0.1, lambda_q=0.1)
     expected = evaluate(cache, 4, weights, None)
     outputs = []
     actual = evaluate(cache, 4, weights, None, outputs=outputs)
@@ -277,3 +300,123 @@ def test_export_graph_preserves_order_and_tail(mode):
             ref = cache.forward(idx, virial=store.has_virial)
             for column, key in zip(outputs[i], ("Etot", "q", "forces", "v_sys")):
                 torch.testing.assert_close(column, ref[key], rtol=2e-5, atol=1e-5)
+
+
+def test_edge_index_handles_periodic_self_images():
+    from types import SimpleNamespace
+    from torchnep_qnep.fast import _EdgeIndex
+
+    # Every occurrence is a distinct image even if the endpoints match.
+    pairs = SimpleNamespace(
+        starts=torch.tensor([0, 0, 3, 5], dtype=torch.int32),
+        offset=np.array([0, 0, 3, 5]),
+        stride=5,
+        pair=torch.tensor([[0, 0, 1, 0, 0], [1, 1, 1, 0, 1]], dtype=torch.int32),
+    )
+    edges = _EdgeIndex(pairs, 3, 3)
+    edges.fill(pairs, torch.empty(0, dtype=torch.long), 0, 1)
+    edges.fill(pairs, torch.tensor([0, 0, 0, 1, 1]), 1, 3)
+    assert edges.rows.tolist() == [[0, 0, 0, 0], [0, 2, 6, 6], [0, 3, 4, 4]]
+    assert edges.index.tolist() == [0, 1, 2, ~0, ~1, ~2, 0, 1, ~0, ~1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_large_center_graph_gradients():
+    pytest.importorskip("cuda.bindings.nvrtc")
+    torch.manual_seed(121)
+    dev = torch.device("cuda")
+    cfg = config(0)
+    cfg.update(l_max=[4, 2, 0], n_max_angular=6, basis_size_angular=6, neuron=30)
+    # Force multiple neighbor tiles, more than eight warps of atoms
+    # and empty rows on a partially filled final step.
+    data = frames()
+    rng = np.random.default_rng(42)
+    for i, n in [(0, 271), (1, 387)]:
+        data[i].update(
+            natoms=n,
+            positions=rng.random((n, 3)) @ data[i]["cell"],
+            species=rng.choice(cfg["type_names"], n).tolist(),
+            forces=rng.normal(size=(n, 3)),
+        )
+    structs = training_structures(data, cfg, "compact")
+    store = QNEPDataStore(structs, dev, torch.float32, cfg)
+    model = QNEPModel(cfg).to(dev).float()
+    model.q_scaler.fill_(0.1)
+    cache, _ = prepare(model, store, None, 4)
+    assert cache.ang.rows.diff().max().item() > 32
+    tw = torch.tensor([1.0, 3.0, 1.5], device=dev)
+    weights = dict(lambda_e=1.0, lambda_f=0.4, lambda_v=0.8, lambda_q=0.1)
+    params = [p for p in model.parameters() if p.requires_grad]
+    _check_gradients(model, store, cache, [0, 1, 4], dev, params, tw, weights)
+
+
+def test_cuda_compile_cache(tmp_path, monkeypatch):
+    pytest.importorskip("cuda.bindings.nvrtc")
+    from torchnep_qnep import kernels
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("TORCHNEP_CUDA_CACHE", raising=False)
+    monkeypatch.setattr(kernels.driver, "cuDriverGetVersion", lambda: (0, 12000))
+    monkeypatch.setattr(kernels.nvrtc, "nvrtcVersion", lambda: (0, 12, 8))
+    # Exercise persistent lookup without loading a real module or using a GPU.
+    calls = []
+
+    def make_program(*args):
+        calls.append(args[0])
+        return (0, 1)
+
+    nvrtc = kernels.nvrtc
+    monkeypatch.setattr(nvrtc, "nvrtcCreateProgram", make_program)
+    monkeypatch.setattr(nvrtc, "nvrtcCompileProgram", lambda *args: (0,))
+    monkeypatch.setattr(nvrtc, "nvrtcGetCUBINSize", lambda *args: (0, 4))
+    monkeypatch.setattr(nvrtc, "nvrtcGetCUBIN", lambda *args: (0,))
+    monkeypatch.setattr(nvrtc, "nvrtcDestroyProgram", lambda *args: (0,))
+
+    compile_once = kernels._compile.__wrapped__
+    config = ("70", (("A", 3),), "example")
+    assert compile_once(*config) == compile_once(*config)
+    assert len(calls) == 1
+    cache = next(tmp_path.rglob("*.cubin"))
+    cache.write_bytes(b"partial")
+    compile_once(*config)
+    compile_once("70", (("A", 4),), "example")
+    compile_once("70", (("A", 3),), "updated")
+    compile_once("80", *config[1:])
+    assert len(calls) == 5
+    monkeypatch.setenv("TORCHNEP_CUDA_CACHE", "0")
+    compile_once(*config)
+    assert len(calls) == 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("channels, neurons, mode", [(7, 30, 0), (9, 40, 0), (7, 30, 3)])
+def test_zbl_pair_tables(channels, neurons, mode):
+    pytest.importorskip("cuda.bindings.nvrtc")
+    dev = torch.device("cuda")
+    torch.manual_seed(99)
+    cfg = config(mode)
+    cfg.update(
+        zbl=2.5,
+        typewise_cutoff_zbl_factor=0.7 if mode else None,
+        n_max_angular=channels - 1,
+        l_max=[4, 2, 0],
+        basis_size_angular=7,
+        neuron=neurons,
+    )
+    data = frames()
+    for s in data:
+        # Keep the closest contacts inside the ZBL interval but away
+        # from the singularity at zero separation.
+        lattice = np.stack(np.meshgrid(*([np.arange(4)] * 3)), axis=-1).reshape(-1, 3)
+        s["positions"] = lattice[: s["natoms"]] * (1.35 if mode else 1.65)
+    structs = training_structures(data, cfg, "compact")
+    store = QNEPDataStore(structs, dev, torch.float32, cfg)
+    model = QNEPModel(cfg).to(dev).float()
+    model.q_scaler.fill_(0.1)
+    cache, _ = prepare(model, store, None, 4)
+    assert cache.zbl.abs().max().item() > 0
+    assert (cache.ang.edges is not None) == (channels <= 8)
+    tw = torch.tensor([1.0, 3.0, 1.5], device=dev)
+    weights = dict(lambda_e=1.0, lambda_f=0.4, lambda_v=0.8, lambda_q=0.1)
+    params = [p for p in model.parameters() if p.requires_grad]
+    _check_gradients(model, store, cache, [2, 1, 4], dev, params, tw, weights)

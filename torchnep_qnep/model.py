@@ -865,8 +865,9 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
     if "charge_mode" not in cfg:
         raise ValueError(f"{path}: missing model field")
     if cfg.pop("_zbl_flexible", False):
-        cfg["zbl_flexible"] = blocks["zbl_parameters"].reshape(-1, 10)
-        cfg["zbl"] = float(cfg["zbl_flexible"][:, 1].max())
+        table = blocks["zbl_parameters"].reshape(-1, 10)
+        cfg["zbl_flexible"] = table.tolist()
+        cfg["zbl"] = float(table[:, 1].max())
     if config:
         cfg.update(config)
     cfg.setdefault("neuron", 30)

@@ -42,6 +42,9 @@ def test_dispatch(inputs, setting, mode):
     path, _ = inputs
     path.write_text(INPUT.replace("model nep", setting))
     cfg = parse_qnep_in(path)
+    assert cfg["zbl"] == 2.5
+    assert cfg["typewise_cutoff_zbl_factor"] == 0.7
+    assert not cfg["_explicit"].intersection({"zbl", "typewise_cutoff_zbl_factor"})
     assert cfg["charge_mode"] == mode
     assert cfg["lambda_q"] == (0.1 if mode else 0)
 
@@ -132,3 +135,69 @@ def test_master_rejects_unsupported_layout(inputs, line):
     path.write_text(INPUT + line + "\n")
     with pytest.raises(ValueError, match="GPUMD|angular cutoff"):
         parse_qnep_in(path)
+
+
+@pytest.mark.parametrize("line, radius, factor", [
+    ("", 2.5, 0.7),
+    ("zbl 2.1", 2.1, 0.7),
+    ("use_typewise_cutoff zbl 0.8 # alias", 2.5, 0.8),
+    ("zbl 2\nuse_typewise_cutoff_zbl 0.9", 2, 0.9),
+    ("use_typewise_cutoff_zbl off", 2.5, None),
+    ("zbl off", None, None),
+])
+def test_zbl_roundtrip(inputs, tmp_path, line, radius, factor):
+    path, _ = inputs
+    path.write_text(INPUT + line + "\n")
+    model = QNEPModel(parse_qnep_in(path))
+    target = tmp_path / "nep.txt"
+    model.save_qnep_txt(target, 64, 32)
+    restored = load_qnep_txt(target)
+    assert model.zbl == restored.zbl == radius
+    assert getattr(restored, "zbl_typewise_factor", None) == factor
+    if radius is not None:
+        torch.testing.assert_close(restored.zbl_rc_outer_pair, model.zbl_rc_outer_pair)
+
+
+def test_zbl_file_and_invalid_factor(inputs, tmp_path):
+    path, _ = inputs
+    (tmp_path / "zbl.in").write_text("1 2 1 1 1 1 1 1 1 1\n" * 3)
+    path.write_text(INPUT + "zbl zbl.in\n")
+    cfg = parse_qnep_in(path)
+    assert len(cfg["zbl_flexible"]) == 3 and cfg["zbl"] == 2
+    assert "typewise_cutoff_zbl_factor" not in cfg
+    target = tmp_path / "flexible.txt"
+    QNEPModel(cfg).save_qnep_txt(target, 64, 32)
+    assert load_qnep_txt(target).config["zbl_flexible"] == cfg["zbl_flexible"]
+    for line in ("use_typewise_cutoff zbl 0.1", "use_typewise_cutoff zbl nan",
+                 "use_typewise_cutoff 0.7", "use_typewise_cutoff_zbl"):
+        path.write_text(INPUT + line + "\n")
+        with pytest.raises(ValueError):
+            parse_qnep_in(path)
+
+
+def test_resume_legacy_without_zbl(inputs, tmp_path):
+    path, data = inputs
+    path.write_text(INPUT.replace("epoch 2", "epoch 1") + "zbl off\n")
+    out = tmp_path / "initial"
+    kw = dict(device="cpu", run_seed=7, valid_ratio=0)
+    train_qnep(path, data, output_dir=out, **kw)
+    ck = torch.load(out / "checkpoint.pt", map_location="cpu", weights_only=True)
+    ck.pop("zbl_settings")
+    torch.save(ck, out / "checkpoint.pt")
+    path.write_text(INPUT)
+    train_qnep(path, data, output_dir=out, restart=True, **kw)
+    assert load_qnep_txt(out / "nep_final.txt").zbl is None
+    train_qnep(path, data, output_dir=tmp_path / "fine", finetune_from=out / "nep_final.txt", **kw)
+    assert load_qnep_txt(tmp_path / "fine/nep_final.txt").zbl is None
+
+
+@pytest.mark.parametrize("name, mode", [("nep", 0), ("qnep3", 3)])
+def test_example_zbl_defaults(name, mode):
+    root = Path(__file__).resolve().parents[1]
+    path = root / "examples" / name / "nep.in"
+    cfg = parse_qnep_in(path)
+    assert cfg["charge_mode"] == mode
+    assert {"zbl", "typewise_cutoff_zbl_factor"} <= cfg["_explicit"]
+    assert cfg["zbl"] == 2.5 and cfg["typewise_cutoff_zbl_factor"] == 0.7
+    if name == "nep":
+        assert path.read_text().strip() in (root / "README.md").read_text()

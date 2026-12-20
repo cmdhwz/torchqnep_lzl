@@ -29,8 +29,8 @@ template <int LEN> struct VectorGather<LEN, true> {
 };
 
 // Pairs are sorted by frame and type pair. Geometry columns are the K
-// basis values, K derivatives, displacement, inverse distance, then (for
-// angular pairs) the harmonics and ZBL force.
+// basis values, K derivatives, displacement, inverse distance, then optionally
+// the harmonics for wide expansions.
 // g is [batch, 2*N, capacity], with values followed by derivatives.
 KERNEL moment_ang(I ids, I starts, I pair, F geo, F c, float *g, int stride, int capacity) {
     constexpr int N = NA, K = KA;
@@ -56,6 +56,11 @@ KERNEL moment_ang(I ids, I starts, I pair, F geo, F c, float *g, int stride, int
 }
 
 __device__ __forceinline__ void gradients(float, float, float, float3 *);
+#if M <= 32
+__device__ __forceinline__ void values(float, float, float, float *);
+#endif
+// Long expansions retain a copy in pair order. Short expansions
+// reconstruct the harmonics directly from the cached displacement.
 // For pair i->j, u = dLoss/dF_i - dLoss/dF_j - r^T dLoss/dV_j.
 // Contract u into the spatial derivative to get the adjoint of the
 // descriptor weights. Propagate both g and g' adjoints to c in tiles_ang.
@@ -97,11 +102,20 @@ __device__ void forces(I ids, I starts, I pair, F geo, F g, F w, float *force, f
         for (int n = 0; n < N; ++n)
             grad[n] = gradp[n] = 0;
     }
+
+#if M <= 32
+    float harmonics[M];
+    values(x * inv, y * inv, z * inv, harmonics);
+#endif
     float3 gradY[M];
     gradients(x * inv, y * inv, z * inv, gradY);
 #pragma unroll
     for (int l = 0; l < L; ++l) {
+#if M <= 32
+        float bl = harmonics[l];
+#else
         float bl = geo[(2 * K + 4 + l) * stride];
+#endif
         float dx = gradY[l].x, dy = gradY[l].y, dz = gradY[l].z;
         float dot = dx * u + dy * v + dz * h, val = 0, deriv = 0;
         if (BACK)
@@ -146,9 +160,9 @@ __device__ void forces(I ids, I starts, I pair, F geo, F g, F w, float *force, f
         }
     } else {
         float proj = dr - (u * x + v * y + h * z) * inv * inv;
-        u = (u + proj * x) * inv + geo[(2 * K + 4 + L) * stride];
-        v = (v + proj * y) * inv + geo[(2 * K + 5 + L) * stride];
-        h = (h + proj * z) * inv + geo[(2 * K + 6 + L) * stride];
+        u = (u + proj * x) * inv;
+        v = (v + proj * y) * inv;
+        h = (h + proj * z) * inv;
         float vec[] = {u, v, h}, rij[] = {x, y, z};
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
@@ -280,14 +294,14 @@ KERNEL electro_back(I ids, I nat, I offsets, F H, F q, float *dq, int stride, F 
 // terms from differentiating their product along the force residual.
 template <bool BACK>
 __device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F dir, float *s,
-                           int cap) {
+                           int cap, int stride) {
     constexpr int COL = (NA * M + SUM_THREADS - 1) / SUM_THREADS;
     int b = blockIdx.y, f = ids[b], a = blockIdx.x;
     int first = rows[f * (A + 1) + a], last = rows[f * (A + 1) + a + 1], lane = threadIdx.x % 32,
         warp = threadIdx.x / 32;
     int base = starts[f];
     g += b * cap * 2 * NA;
-    __shared__ float X[32][NA], DX[32][NA], Y[32][M], DY[32][M];
+    __shared__ float X[32][NA], DX[32][NA], Y[32][M + 1 - M % 2], DY[32][M + 1 - M % 2];
     float sum[COL] = {};
     for (int t = first; t < last; t += 32) {
         int count = min(32, last - t);
@@ -298,22 +312,40 @@ __device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F
             if (BACK)
                 DX[lane][n] = g[(n + NA) * cap + p];
         }
+#if M <= 32
+        if (!warp && lane < count) {
+            F xyz = harmonics + base + p;
+            float inv = xyz[3 * stride], h[M];
+            values(xyz[0] * inv, xyz[stride] * inv, xyz[2 * stride] * inv, h);
 #pragma unroll
-        for (int i = warp; i < 32; i += SUM_THREADS / 32) {
-            if (i >= count)
-                break;
-            int id = __shfl_sync(0xffffffff, p, i);
-            float dr = BACK ? dir[(b * cap + id) * (M + 1)] : 0.f;
-#pragma unroll
-            for (int j = lane; j < M; j += 32) {
-                float y = harmonics[(base + t + i) * M + j];
+            for (int j = 0; j < M; j++) {
                 if (BACK) {
-                    Y[i][j] = dir[(b * cap + id) * (M + 1) + 1 + j];
-                    DY[i][j] = y * dr;
+                    F tangent = dir + (b * cap + p) * (M + 1);
+                    Y[lane][j] = tangent[j + 1];
+                    DY[lane][j] = h[j] * tangent[0];
                 } else
-                    Y[i][j] = y;
+                    Y[lane][j] = h[j];
             }
         }
+#else
+        if (!BACK) {
+            for (int i = threadIdx.x; i < count * M; i += SUM_THREADS)
+                Y[i / M][i % M] = harmonics[(base + t) * M + i];
+        } else {
+#pragma unroll
+            for (int i = warp; i < 32; i += SUM_THREADS / 32) {
+                if (i >= count)
+                    break;
+                int id = __shfl_sync(0xffffffff, p, i);
+                F tangent = dir + (b * cap + id) * (M + 1);
+#pragma unroll
+                for (int j = lane; j < M; j += 32) {
+                    Y[i][j] = tangent[j + 1];
+                    DY[i][j] = harmonics[(base + t + i) * M + j] * tangent[0];
+                }
+            }
+        }
+#endif
         __syncthreads();
 #pragma unroll 6
         for (int i = 0; i < count; ++i) {
@@ -336,22 +368,25 @@ __device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F
             s[(b * A + a) * M * NA + j] = sum[k];
     }
 }
-KERNEL sum_ang(I ids, I starts, I rows, I order, F harmonics, F g, F dir, float *s, int cap) {
+KERNEL sum_ang(I ids, I starts, I rows, I order, F harmonics, F g, F dir, float *s, int cap,
+               int stride) {
     if (dir)
-        center_sum<true>(ids, starts, rows, order, harmonics, g, dir, s, cap);
+        center_sum<true>(ids, starts, rows, order, harmonics, g, dir, s, cap, stride);
     else
-        center_sum<false>(ids, starts, rows, order, harmonics, g, dir, s, cap);
+        center_sum<false>(ids, starts, rows, order, harmonics, g, dir, s, cap, stride);
 }
 
 // Pairs are sorted by (frame, type pair). Each block contracts one
 // tile in shared memory, producing one partial gradient per coefficient.
 KERNEL tiles_ang(I ids, I starts, I pair, F geo, I tiles, F ds, F dg, float *dc, int stride,
                  int capacity) {
-    constexpr int block = 128, N = NA, K = KA, L = M;
+    constexpr int block = TILE_THREADS, N = NA, K = KA, L = M;
+    constexpr int parts = 128 / block;
     int b = blockIdx.y, f = ids[b], lane = threadIdx.x;
-    int at = 2 * (f * gridDim.x + blockIdx.x);
-    int first = tiles[at], count = tiles[at + 1];
-    if (!count)
+    int at = 2 * ((f * gridDim.x + blockIdx.x) / parts);
+    int delta = (blockIdx.x % parts) * block;
+    int first = tiles[at] + delta, count = min(block, tiles[at + 1] - delta);
+    if (count <= 0)
         return;
     int p = first + lane, r = starts[f] + p;
     int type = pair[starts[f] + first + 2 * stride];
@@ -362,6 +397,12 @@ KERNEL tiles_ang(I ids, I starts, I pair, F geo, I tiles, F ds, F dg, float *dc,
 #pragma unroll
         for (int k = 0; k < 2 * K; ++k)
             X[k][lane] = geo[k * stride + r];
+#if M <= 32
+        float harmonics[M];
+        float inv = geo[(2 * K + 3) * stride + r];
+        values(geo[2 * K * stride + r] * inv, geo[(2 * K + 1) * stride + r] * inv,
+               geo[(2 * K + 2) * stride + r] * inv, harmonics);
+#endif
         VectorGather<N * L> x(ds + i * L * N);
         float v[N];
 #pragma unroll
@@ -369,7 +410,11 @@ KERNEL tiles_ang(I ids, I starts, I pair, F geo, I tiles, F ds, F dg, float *dc,
             v[n] = dg[n * capacity];
 #pragma unroll
         for (int l = 0; l < L; ++l) {
+#if M <= 32
+            float y = harmonics[l];
+#else
             float y = geo[(2 * K + 4 + l) * stride + r];
+#endif
 #pragma unroll
             for (int n = 0; n < N; ++n)
                 v[n] += y * x[l * N + n];
@@ -384,7 +429,7 @@ KERNEL tiles_ang(I ids, I starts, I pair, F geo, I tiles, F ds, F dg, float *dc,
     for (int nk = lane; nk < N * K; nk += block) {
         int n = nk / K, k = nk % K;
         float sum = 0;
-#pragma unroll 16
+#pragma unroll 8
         for (int t = 0; t < count; ++t)
             sum += X[k][t] * Y[n][t] + X[K + k][t] * Y[N + n][t];
         atomicAdd(dc + type * N * K + nk, sum);
@@ -482,8 +527,8 @@ KERNEL ann_back(I ids, I map, F x, F w, F b, F heads, F scaler, float *h, float 
 }
 
 // Packed NEP has one energy derivative per frame, shared by all its atoms.
-KERNEL ann_back_frame(I ids, I map, F x, F w, F b, F heads, F scaler, float *h, float *e,
-                      float *q, F dh, float *dx, float *pd) {
+KERNEL ann_back_frame(I ids, I map, F x, F w, F b, F heads, F scaler, float *h, float *e, float *q,
+                      F dh, float *dx, float *pd) {
     hidden<true, true>(ids, map, x, w, b, heads, scaler, h, e, q, dh, dx, pd);
 }
 
@@ -546,7 +591,8 @@ __device__ void response(I ids, I map, F h, F pot, F w, F heads, F scaler, float
             int j = lane + 32 * n;
             if (j >= NH)
                 continue;
-            float y = h[j], v = heads[j] + (NHEADS == 2 ? p * heads[NH + j] : 0.f), dy = 1.f - y * y;
+            float y = h[j], v = heads[j] + (NHEADS == 2 ? p * heads[NH + j] : 0.f),
+                  dy = 1.f - y * y;
             float g = z[n] * dy;
             if (NHEADS == 2)
                 grad += g * heads[NH + j];
@@ -580,7 +626,7 @@ KERNEL radial(I ids, I loc, F c, F basis, float *r, int batch_order, int pitch) 
     if (t >= 0) {
         F x = basis + ((batch_order ? b : f) * A + a) * RK;
         F w = c + (t * NR + lane) * RK;
-#pragma unroll 8
+#pragma unroll 16
         for (int k = 0; k < RK; ++k)
             v += w[k] * x[k];
     }
@@ -606,7 +652,7 @@ KERNEL radial_weights(I ids, I loc, F c, F w, float *wc, int pitch) {
 // Aggregate the radial virial in the block. The training loss needs
 // only its sum per structure and the radial term is symmetric.
 KERNEL radial_pairs(I ids, I starts, I pair, F geo, int stride, F wc, float *force, float *virial,
-                    float *direction, int cap) {
+                    float *direction, int cap, int per_edge) {
     int b = blockIdx.y, f = ids[b], l = blockIdx.x * blockDim.x + threadIdx.x;
     int p = starts[f] + l;
     float x = 0, y = 0, z = 0, dr = 0;
@@ -631,28 +677,38 @@ KERNEL radial_pairs(I ids, I starts, I pair, F geo, int stride, F wc, float *for
 #pragma unroll
             for (int k = 0; k < KR; ++k)
                 dr += wc[off + k] * geo[(3 + k) * stride];
-            float r[] = {x, y, z};
+            if (per_edge) {
+                reinterpret_cast<float4 *>(force)[b * cap + l] =
+                    make_float4(x * dr, y * dr, z * dr, 0.f);
+            } else {
+                float r[] = {x, y, z};
 #pragma unroll
-            for (int k = 0; k < 3; ++k) {
-                float v = dr * r[k];
-                atomicAdd(force + 3 * i + k, v);
-                atomicAdd(force + 3 * j + k, -v);
+                for (int k = 0; k < 3; ++k) {
+                    float v = dr * r[k];
+                    atomicAdd(force + 3 * i + k, v);
+                    atomicAdd(force + 3 * j + k, -v);
+                }
             }
         }
     }
     if (!direction && virial) {
         float r[] = {x, y, z};
+        __shared__ float panel[9][4];
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
 #pragma unroll
             for (int m = 0; m <= k; ++m) {
                 float val = reduce(-r[m] * (dr * r[k]));
-                if (threadIdx.x % 32 == 0) {
-                    atomicAdd(virial + 9 * b + 3 * m + k, val);
-                    if (m != k)
-                        atomicAdd(virial + 9 * b + 3 * k + m, val);
-                }
+                if (threadIdx.x % 32 == 0)
+                    panel[3 * m + k][threadIdx.x / 32] = val;
             }
+        }
+        __syncthreads();
+        int t = threadIdx.x;
+        if (t < 9) {
+            int m = t / 3, k = t % 3;
+            float *s = panel[3 * min(m, k) + max(m, k)];
+            atomicAdd(virial + 9 * b + t, (s[0] + s[1]) + (s[2] + s[3]));
         }
     }
 }
@@ -664,6 +720,7 @@ KERNEL radial_direction(I ids, I starts, I rows, F deriv, F direction, float *db
     int b = blockIdx.y, f = ids[b], row = f * (A * NT + 1) + g;
     int lo = rows[row], hi = rows[row + 1];
     float sum = 0;
+#pragma unroll 10
     for (int p = lo; p < hi; ++p)
         sum += deriv[(starts[f] + p) * KR + k] * direction[b * cap + p];
     db[b * A * RK + g * KR + k] = sum;
@@ -850,5 +907,36 @@ KERNEL errors_grad(I ids, I nat, I types, F active, F tw, F fw, F energy, F forc
         dv[b * 9 + lane] = (lane == 2 || lane == 3 || lane == 7)
                                ? 0.f
                                : factor * (v[b * 9 + lane] - virial[r * 9 + lane]) / n / n;
+    }
+}
+
+KERNEL edge_sum(I ids, I rs, I rr, I rm, F rf, int rc, I as, I ar, I am, F af, int ac, float *out) {
+    int b = blockIdx.y, f = ids[b], a = (blockIdx.x * blockDim.x + threadIdx.x) / 32,
+        lane = threadIdx.x % 32;
+    if (a >= A)
+        return;
+    int row = f * (A + 1) + a;
+    float x = 0, y = 0, z = 0;
+    for (int k = rr[row] + lane; k < rr[row + 1]; k += 32) {
+        int p = rm[2 * rs[f] + k];
+        float4 v = reinterpret_cast<const float4 *>(rf)[b * rc + (p < 0 ? ~p : p)];
+        x += p < 0 ? -v.x : v.x;
+        y += p < 0 ? -v.y : v.y;
+        z += p < 0 ? -v.z : v.z;
+    }
+    for (int k = ar[row] + lane; k < ar[row + 1]; k += 32) {
+        int p = am[2 * as[f] + k];
+        float4 v = reinterpret_cast<const float4 *>(af)[b * ac + (p < 0 ? ~p : p)];
+        x += p < 0 ? -v.x : v.x;
+        y += p < 0 ? -v.y : v.y;
+        z += p < 0 ? -v.z : v.z;
+    }
+    x = reduce(x);
+    y = reduce(y);
+    z = reduce(z);
+    if (!lane) {
+        out[(b * A + a) * 3] = x;
+        out[(b * A + a) * 3 + 1] = y;
+        out[(b * A + a) * 3 + 2] = z;
     }
 }

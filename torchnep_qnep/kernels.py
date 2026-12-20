@@ -1,6 +1,9 @@
 """Small CUDA driver interface. Only imported by the optional FP32 backend."""
 
 import ctypes
+import hashlib
+import os
+import tempfile
 import weakref
 from functools import lru_cache
 from pathlib import Path
@@ -16,25 +19,71 @@ def _check(result):
     return values[0] if values else None
 
 
+def _binary_path(source, options):
+    """Use a private per-user cache. A read-only home must not block training."""
+
+    if os.getenv("TORCHNEP_CUDA_CACHE") == "0":
+        return None
+    try:
+        from cuda.bindings import __version__
+
+        root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        if not root.is_absolute():
+            return None
+        folder = root / "torchnep_qnep" / "cuda"
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if os.name == "posix":
+            info = folder.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return None
+        version = (__version__, nvrtc.nvrtcVersion()[1:], driver.cuDriverGetVersion()[1:])
+        key = hashlib.sha256(repr(version).encode() + b"\0".join(options) + b"\0" + source)
+        return folder / (key.hexdigest() + ".cubin")
+    except (ImportError, OSError, RuntimeError):
+        return None
+
+
+def _write_binary(path, binary):
+
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            tmp = Path(temp) / "kernel"
+            tmp.write_bytes(hashlib.sha256(binary).digest() + binary)
+            tmp.replace(path)
+    except OSError:
+        pass
+
+
 @lru_cache(maxsize=8)
 def _compile(arch, defines, extra):
+
     source = (
         b"\n".join(Path(__file__).with_name(f).read_bytes() for f in ("fast.cu", "step.cu"))
         + extra.encode()
     )
+    args = [
+        b"--std=c++17",
+        f"--gpu-architecture=sm_{arch}".encode(),
+        *(f"-D{k}={v}".encode() for k, v in defines),
+    ]
+    path = _binary_path(source, args)
+    if path is not None:
+        try:
+            data = path.read_bytes()
+            if len(data) > 32 and hashlib.sha256(data[32:]).digest() == data[:32]:
+                return data[32:]
+        except OSError:
+            pass
     prog = _check(nvrtc.nvrtcCreateProgram(source, b"fast.cu", 0, [], []))
     try:
-        args = [
-            b"--std=c++17",
-            f"--gpu-architecture=sm_{arch}".encode(),
-            *(f"-D{k}={v}".encode() for k, v in defines),
-        ]
         if int(nvrtc.nvrtcCompileProgram(prog, len(args), args)[0]):
             log = b" " * _check(nvrtc.nvrtcGetProgramLogSize(prog))
             _check(nvrtc.nvrtcGetProgramLog(prog, log))
             raise RuntimeError(log.decode(errors="replace"))
         binary = b" " * _check(nvrtc.nvrtcGetCUBINSize(prog))
         _check(nvrtc.nvrtcGetCUBIN(prog, binary))
+        if path is not None:
+            _write_binary(path, binary)
         return binary
     finally:
         nvrtc.nvrtcDestroyProgram(prog)
@@ -46,11 +95,24 @@ def _unload(device, module):
 
 
 def _sum_threads(model):
-    # A block owns one atom. Use one warp per radial channel for
-    # medium-width angular expansions instead of looping over columns.
+    # Each block handles one atom. Two components per thread keep
+    # the number of active blocks high for medium-sized expansions.
     channels = model.n_max_angular + 1
     width = model.num_lm * channels
-    return channels * 32 if 5 <= channels <= 8 and 128 < width <= channels * 32 else 128
+    return 96 if 5 <= channels <= 8 and 128 < width <= channels * 32 else 128
+
+
+def _launch_sizes(model, atoms):
+    # The corresponding shared arrays in the CUDA source must use the
+    # same block widths. Keep 128-pair coefficient tiles for wide bases.
+    narrow = (model.n_max_angular + 1) * (model.basis_size_angular + 1) <= 64
+    return dict(
+        SUM_THREADS=_sum_threads(model),
+        TILE_THREADS=32 if narrow else 128,
+        CENTER_THREADS=96,
+        FIT_THREADS=288 if model.dim <= 64 else 128,
+        LOSS_THREADS=384 if atoms > 256 else 128,
+    )
 
 
 def compile_model(arch, model, atoms):
@@ -65,21 +127,38 @@ def compile_model(arch, model, atoms):
         NH=model.num_neurons,
         NT=model.num_types,
         NHEADS=2 if model.charge_mode else 1,
-        SUM_THREADS=_sum_threads(model),
+        **_launch_sizes(model, atoms),
     )
     return _compile(
-        arch, tuple(defines.items()), _polynomials(model) + _harmonic_derivatives(model)
+        arch,
+        tuple(defines.items()),
+        _polynomials(model) + _harmonic_derivatives(model) + _harmonic_values(model),
     )
 
 
 class Kernels:
     def __init__(self, device, model, atoms):
         self.device = device
-        self.sum_threads = _sum_threads(model)
-        # Limit the resident register and shared memory footprint of
-        # the two angular force kernels. Both process whole warps.
-        self.blocks = {"sum_ang": self.sum_threads, "moment_ang": 160,
-                       "force_ang": 96, "adjoint_ang": 64, "response_back": 96}
+        sizes = _launch_sizes(model, atoms)
+        self.sum_threads = sizes["SUM_THREADS"]
+        self.blocks = {
+            "sum_ang": self.sum_threads,
+            "tiles_ang": sizes["TILE_THREADS"],
+            "frame_loss": sizes["LOSS_THREADS"],
+            "center_force": sizes["CENTER_THREADS"],
+            "center_back": sizes["CENTER_THREADS"],
+            "fitting_fwd": sizes["FIT_THREADS"],
+            "fitting_back": sizes["FIT_THREADS"],
+            "radial": 64,
+            "radial_direction": 256,
+            "radial_weights": 320,
+            "angular": 128,
+            "moment_ang": 224,
+            "edge_sum": 192,
+            "force_ang": 96,
+            "adjoint_ang": 64,
+            "response_back": 96,
+        }
         with torch.cuda.device(device):
             arch = "%d%d" % torch.cuda.get_device_capability(device)
             self.module = _check(driver.cuModuleLoadData(compile_model(arch, model, atoms)))
@@ -303,4 +382,37 @@ def _harmonic_derivatives(model):
                 lines.append(f"d[{idx}]=make_float3(0,0,g);")
                 idx += 1
             lines.append("}")
+    return "\n".join(lines) + "}\n"
+
+
+def _harmonic_values(model):
+    """Match the FP32 arithmetic of angular_basis, including separate
+    multiplies in the complex powers. Recompute short expansions
+    instead of duplicating them in the center and pair tables.
+    """
+    if model.num_lm > 32:
+        return ""
+    from torchnep.constants import Z_COEFFICIENT
+
+    lines = [
+        "__device__ __forceinline__ void values(float x,float y,float z,float *h){",
+        "float r0=1.f,i0=0.f,z0=1.f;",
+    ]
+    for l in range(1, model.l_max_3b + 1):
+        p = l - 1
+        lines.append(
+            f"float r{l}=__fmul_rn(x,r{p})-__fmul_rn(y,i{p}),"
+            f"i{l}=__fmul_rn(x,i{p})+__fmul_rn(y,r{p}),z{l}=z*z{p};"
+        )
+    idx = 0
+    for l in range(1, model.l_max_3b + 1):
+        for m in range(l + 1):
+            z = "+".join(
+                f"__fmul_rn({float(c):.10e}f,z{i})" for i, c in enumerate(Z_COEFFICIENT[l][m]) if c
+            )
+            lines.append(f"h[{idx}]=({z})*r{m};")
+            idx += 1
+            if m:
+                lines.append(f"h[{idx}]=({z})*i{m};")
+                idx += 1
     return "\n".join(lines) + "}\n"

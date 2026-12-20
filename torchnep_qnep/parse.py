@@ -23,11 +23,12 @@ and adds the qNEP + two-step keywords TorchNEP rejects:
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from typing import Dict, Any
 
-from torchnep.data import parse_nep_in
+from torchnep.data import parse_nep_in, read_zbl_in, validate_cutoffs
 
 # Extra keywords understood only by this trainer (torchnep rejects them).
 QNEP_ONLY_KEYWORDS = {
@@ -48,35 +49,63 @@ _IGNORED = {"population", "sigma0", "save_potential", "seed", "lambda_1",
             "fine_tune", "prediction", "output_descriptor"}
 
 
-def _strip_qnep_lines(path: str) -> str:
-    """Return the nep.in text with qNEP-only keywords commented out."""
-    with open(path) as f:
-        lines = f.readlines()
-    out = []
-    for line in lines:
-        stripped = line.split("#")[0].strip()
-        if stripped:
-            key = stripped.split()[0].lower()
-            if key in QNEP_ONLY_KEYWORDS:
-                out.append("# " + line)
-                continue
-        out.append(line)
-    return "".join(out)
+_FACTOR = "typewise_cutoff_zbl_factor"
+
+
+def _configure_zbl(config, options, path):
+    """Use TorchNEP's pair tables and cutoff checks with our training defaults."""
+    config["_explicit"].update(options)
+    radius = options.get("zbl", "2.5")
+    factor = options.get(_FACTOR, "0.7")
+    if radius.lower() == "off":
+        return
+    try:
+        config["zbl"] = float(radius)
+    except ValueError:
+        # The table path is relative to the original input, not the temporary file.
+        filename = os.path.join(os.path.dirname(os.path.abspath(path)), radius)
+        if "num_types" not in config:
+            raise ValueError("zbl <file> requires the type line")
+        rows = read_zbl_in(filename, config["num_types"])
+        config.update(zbl_file=filename, zbl_flexible=rows, zbl=max(row[1] for row in rows))
+    else:
+        if factor.lower() != "off":
+            config[_FACTOR] = float(factor)
+    validate_cutoffs(config, where=str(path))
 
 
 def parse_qnep_in(path: str) -> Dict[str, Any]:
     """Parse a qNEP ``nep.in`` into the TorchNEP config dict + qNEP keys."""
     extras: Dict[str, Any] = {}
+    torchnep_lines = []
+    zbl_options = {}
 
     with open(path) as f:
         for lineno, raw in enumerate(f, 1):
+            # Preserve line numbers for errors reported by TorchNEP.
+            torchnep_lines.append("\n")
             line = raw.split("#")[0].strip()
             if not line:
                 continue
             parts = line.split()
             key = parts[0].lower()
             try:
-                if key in ("model", "charge_mode"):
+                if key in ("zbl", "use_typewise_cutoff_zbl", "use_typewise_cutoff"):
+                    if key == "use_typewise_cutoff":
+                        if len(parts) != 3 or parts[1].lower() != "zbl":
+                            raise ValueError("expected use_typewise_cutoff zbl <factor>")
+                        key = "use_typewise_cutoff_zbl"
+                    elif len(parts) != 2:
+                        raise ValueError(f"{key} requires one value")
+                    name = "zbl" if key == "zbl" else _FACTOR
+                    value = parts[-1]
+                    if name == _FACTOR and value.lower() != "off":
+                        if not math.isfinite(float(value)):
+                            raise ValueError("ZBL factor must be finite")
+                    zbl_options[name] = value
+                elif key not in QNEP_ONLY_KEYWORDS:
+                    torchnep_lines[-1] = raw
+                elif key in ("model", "charge_mode"):
                     if len(parts) != 2 or "charge_mode" in extras:
                         raise ValueError("specify one model or charge_mode")
                     if key == "model":
@@ -127,7 +156,7 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
     fd, tmp = tempfile.mkstemp(suffix=".nep_in")
     try:
         with os.fdopen(fd, "w") as f:
-            f.write(_strip_qnep_lines(path))
+            f.writelines(torchnep_lines)
         try:
             config = parse_nep_in(tmp)
         except ValueError as exc:
@@ -138,6 +167,7 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
     config.update(extras)
 
     # ---- defaults --------------------------------------------------------
+    _configure_zbl(config, zbl_options, path)
     # GPUMD's model-free nep.in selects ordinary NEP. Retain the old
     # qNEP shorthand when an explicit charge option is present.
     charge_keys = {"lambda_q", "charge_init", "flip_charge"}

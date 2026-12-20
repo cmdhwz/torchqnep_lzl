@@ -337,21 +337,13 @@ def train_qnep(config_file: str = "nep.in",
     ck = (torch.load(ckpt_path, map_location="cpu", weights_only=False)
           if resumed else None)
 
-    model = QNEPModel(cfg).to(dev).to(dt)
-    with torch.no_grad():
-        model.energy_reference.copy_(torch.tensor(ref, dtype=dt, device=dev))
+    model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
     start_epoch = 0
     if resumed:
-        model.load_state_dict(ck["model"])
         start_epoch = int(ck.get("epoch", 0))
         run_seed = ck.get("run_seed", run_seed)
         _log(f"resume : {ckpt_path} (epoch {start_epoch})")
     elif finetune_from:
-        from .model import load_qnep_txt
-        initial = load_qnep_txt(finetune_from)
-        if initial.charge_mode != model.charge_mode or initial.type_names != model.type_names:
-            raise ValueError("finetune model and element order must match nep.in")
-        model.load_state_dict(initial.state_dict(), strict=False)
         _log(f"finetune from {finetune_from}")
 
     # GPUMD-consistent initialisation (Fan's recommendation).  This does two
@@ -946,8 +938,61 @@ def _save_model(model, out_dir, nn_r, nn_a, name, legacy=False):
         write(stem + "_legacy.txt", model.save_qnep_legacy)
 
 
+def _initial_model(cfg, dev, dt, ref, checkpoint, finetune_from):
+    """Apply new training defaults only when the source has no prior settings."""
+    factor = "typewise_cutoff_zbl_factor"
+    initial = None
+    if checkpoint is not None:
+        state = checkpoint["model"]
+        source = checkpoint.get("zbl_settings")
+        if source is None:
+            # Older checkpoints only stored ZBL buffers. Their numeric cutoff
+            # still comes from the original nep.in when ZBL was enabled.
+            source = {}
+            if "atomic_numbers" in state:
+                source["zbl"] = cfg.get("zbl")
+                if "zbl_rc_inner_per_type" in state:
+                    source[factor] = cfg.get(factor)
+        if "zbl_flexible" in state:
+            source = dict(source, zbl_flexible=state["zbl_flexible"].tolist())
+    elif finetune_from:
+        from .model import load_qnep_txt
+        initial = load_qnep_txt(finetune_from)
+        if initial.charge_mode != cfg["charge_mode"] or initial.type_names != cfg["type_names"]:
+            raise ValueError("finetune model and element order must match nep.in")
+        source = initial.config
+    else:
+        source = None
+    if source is not None:
+        explicit = cfg["_explicit"]
+        if not explicit.intersection(("zbl", factor)):
+            for key in ("zbl", factor, "zbl_flexible"):
+                cfg.pop(key, None)
+                if source.get(key) is not None:
+                    cfg[key] = source[key]
+        elif checkpoint is not None and factor not in explicit and source.get(factor) is None:
+            # A legacy nep.in with only a numeric zbl used a uniform cutoff.
+            cfg.pop(factor, None)
+        if checkpoint is not None and "zbl_settings" in checkpoint:
+            if any(cfg.get(k) != source.get(k) for k in ("zbl", factor)):
+                raise ValueError("restart requires the same ZBL settings as the checkpoint")
+
+    model = QNEPModel(cfg).to(dev).to(dt)
+    with torch.no_grad():
+        model.energy_reference.copy_(torch.tensor(ref, dtype=dt, device=dev))
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint["model"])
+    elif initial is not None:
+        # Keep the new model's ZBL tables when fine-tuning with explicit overrides.
+        model.load_state_dict({k: v for k, v in initial.state_dict().items()
+                               if not k.startswith("zbl_") and k != "atomic_numbers"}, strict=False)
+    return model
+
+
 def _save_checkpoint(path, model, optim, epoch, run_seed):
     torch.save({"model": model.state_dict(),
+                "zbl_settings": {"zbl": model.zbl,
+                                 "typewise_cutoff_zbl_factor": getattr(model, "zbl_typewise_factor", None)},
                 "optimizer": optim.state_dict() if optim else None,
                 "epoch": epoch, "run_seed": run_seed,
                 "q_scaler": model.q_scaler.detach().cpu()}, path)

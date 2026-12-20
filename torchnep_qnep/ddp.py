@@ -252,22 +252,12 @@ def train_qnep_ddp(config_file: str = "nep.in",
     max_nn_r, max_nn_a = int(_nn[0]), int(_nn[1])
 
     # ---- model -----------------------------------------------------------
-    model = QNEPModel(cfg).to(dev).to(dt)
-    with torch.no_grad():
-        model.energy_reference.copy_(torch.tensor(ref, dtype=dt, device=dev))
+    from .train import _initial_model, _save_checkpoint
     ckpt_path = os.path.join(output_dir, "checkpoint.pt")
     resumed = restart and os.path.exists(ckpt_path)
-    start_epoch = 0
-    if resumed:
-        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        model.load_state_dict(ck["model"])
-        start_epoch = int(ck.get("epoch", 0))
-    elif finetune_from:
-        from .model import load_qnep_txt
-        initial = load_qnep_txt(finetune_from)
-        if initial.charge_mode != model.charge_mode or initial.type_names != model.type_names:
-            raise ValueError("finetune model and element order must match nep.in")
-        model.load_state_dict(initial.state_dict(), strict=False)
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False) if resumed else None
+    model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
+    start_epoch = int(ck.get("epoch", 0)) if resumed else 0
     # Every rank must start from identical weights.
     for p in model.parameters():
         dist.broadcast(p.data, src=0)
@@ -584,10 +574,7 @@ def train_qnep_ddp(config_file: str = "nep.in",
                 _log(f"{'':18s}| val | {_fmt_metrics(val, raw.charge_mode)}", rank)
 
         if rank == 0 and (epoch + 1) % max(1, checkpoint_interval) == 0:
-            torch.save({"model": raw.state_dict(),
-                        "optimizer": optim.state_dict(),
-                        "epoch": epoch + 1, "run_seed": run_seed,
-                        "q_scaler": raw.q_scaler.detach().cpu()}, ckpt_path)
+            _save_checkpoint(ckpt_path, raw, optim, epoch + 1, run_seed)
 
         if patience > 0 and bad >= patience:
             for g in optim.param_groups:

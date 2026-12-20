@@ -1,6 +1,8 @@
 type 2 Si O
 model qnep3
 cutoff 5 4
+zbl 2.5
+use_typewise_cutoff_zbl 0.7
 #l_max 4 2 0
 #neuron 30
 lambda_e 1.0

@@ -47,6 +47,8 @@ qnep-train --help
 type 2 Si O
 model nep
 cutoff 5 4
+zbl 2.5
+use_typewise_cutoff_zbl 0.7
 #l_max 4 2 0
 #neuron 30
 lambda_e 1.0
@@ -57,6 +59,10 @@ stage2 0
 batch 4
 epoch 600
 ```
+
+新训练的 NEP、QNEP2 和 QNEP3 即使省略这两行，也默认启用 ZBL 短程排斥。每对元素的外截断半径取两者共价半径之和的 0.7 倍，上限为 2.5 Å。训练器也接受 `use_typewise_cutoff zbl 0.7`。显式填写其他半径或系数可覆盖对应默认值。
+
+要复现以前未启用 ZBL 的训练，请用 `zbl off` 替换这两行。若只想使用固定截断半径，请保留 `zbl 2.5` 并将第二行改为 `use_typewise_cutoff_zbl off`。这两个关闭选项仅供本训练器使用。读取已有势文件时沿用文件中的设置。
 
 若使用两阶段训练，请设 `stage2 1`。例如，`start_stage2 300` 表示完成前 300 轮后切换。用 `stage2_lr` 和 `stage2_lambda_e`、`stage2_lambda_f`、`stage2_lambda_v` 指定第二阶段学习率和损失权重。
 
@@ -87,7 +93,7 @@ qnep-train --config nep.in --data train.xyz --output output \
 | CPU | `--device cpu --accelerator eager` |
 | 两张 GPU，使用 DDP | `--device 0,1` |
 
-缓存加速需要单张 NVIDIA GPU、FP32、紧凑邻居表、完整的能量和力标签，以及足够的显存。每个数据集内的维里标签应全部存在或全部缺省。缓存占用会随结构数量和单帧原子数增加。首次运行包含编译和预处理时间。
+缓存加速需要单张 NVIDIA GPU、FP32、紧凑邻居表、完整的能量和力标签，以及足够的显存。每个数据集内的维里标签应全部存在或全部缺省。缓存占用会随结构数量和单帧原子数增加。首次运行包含编译和预处理时间。后续运行可复用相同硬件架构、内核源码和编译选项对应的 CUDA 二进制文件。设置环境变量 `TORCHNEP_CUDA_CACHE=0` 可关闭磁盘编译缓存。
 
 日志出现 `cached CUDA training ready` 表示已启用缓存。出现 `Using streaming training` 时，查看括号内的原因。使用多卡或双精度时请选择自动模式或流式计算。
 

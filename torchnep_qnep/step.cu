@@ -57,9 +57,10 @@ KERNEL charge_response(I ids, I nat, F h, F q, F coeff, float *d, float *frame) 
 // force is overwritten by its adjoint. Slots 0,4,8,1,5,6 correspond to
 // xx,yy,zz,xy,yz,zx. Preserve the trainer's distinct validation weights.
 KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F forces, F virial,
-                  F charge, F e, F ref, F zbl, F bias, F frame, F q, F h, float *force,
-                  F vr, F va, F coeff, float *rows,
-                  float *de, float *dq, float *dv, float *dv6, float *bias_grad) {
+                  F charge, F e, F ref, F zbl, F bias, F frame, F q, F h, float *force, F vr, F va,
+                  F zforce, F zvirial, F coeff, float *rows, float *de, float *dq, float *dv,
+                  float *dv6, float *bias_grad) {
+    constexpr int width = LOSS_THREADS, warps = width / 32;
     int b = blockIdx.y, f = ids[b], n = nat[f], lane = threadIdx.x;
     float a = active[b], w = a * fw[f], ne = 0, nf = 0;
     if (de) {
@@ -70,7 +71,7 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
     }
     const int vi[] = {0, 4, 8, 1, 5, 6};
     float local = 0, sf = 0, v[6] = {};
-    for (int i = lane; i < n; i += 128) {
+    for (int i = lane; i < n; i += width) {
         int r = b * A + i;
         if (NHEADS == 1) {
             int j = f * A + i;
@@ -81,6 +82,8 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
             float pred = force[3 * r + k] + (NHEADS == 2 ? q[r] * h[10 * r + 1 + k] : 0.f);
+            if (zforce)
+                pred += zforce[(f * A + i) * 3 + k];
             float delta = pred - forces[(f * A + i) * 3 + k];
             sf += (delta * t) * (delta * t);
             if (de)
@@ -93,7 +96,7 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
         }
     }
     // Reduce energy, force and virial with one block barrier.
-    __shared__ float panel[8][4];
+    __shared__ float panel[8][warps];
     int l = lane % 32, warp_id = lane / 32;
     if (NHEADS == 1) {
         local = reduce(local);
@@ -118,7 +121,12 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
     if (va && lane < 6) {
         int k = vi[lane];
         float *p = panel[1 + lane];
-        float val = p[0] + p[1] + p[2] + p[3];
+        float val = 0;
+#pragma unroll
+        for (int j = 0; j < warps; j++)
+            val += p[j];
+        if (zvirial)
+            val += zvirial[f * 9 + k];
         float diff = (vr[b * 9 + k] + val - virial[f * 9 + k]) / n;
         sv = diff * diff;
         if (dv)
@@ -128,7 +136,7 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
         dv[b * 9 + lane] = 0;
     sv = reduce(sv);
     if (NHEADS == 1)
-        local = reduce(lane < 4 ? panel[7][lane] : 0.f);
+        local = reduce(lane < warps ? panel[7][lane] : 0.f);
     if (!lane) {
         float pred = NHEADS == 1 ? local : frame[3 * b];
         float err = pred / n - energy[f] / n;
@@ -139,7 +147,10 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
             dq[b] = 2.f * a * (coeff[3] / ne) * delta / n;
             atomicAdd(bias_grad, -n * ded);
         }
-        sf = panel[0][0] + panel[0][1] + panel[0][2] + panel[0][3];
+        sf = 0;
+#pragma unroll
+        for (int j = 0; j < warps; j++)
+            sf += panel[0][j];
         float values[] = {w * err * err,
                           (de ? w : a) * sf / 3.f,
                           w * sv / (de ? 36.f : 6.f),
@@ -199,7 +210,7 @@ KERNEL raw_grad(I ids, I nat, F de, F delta, F dp, F q, F h, F coeff, float *dq)
 #define RY ((NR + 7) / 8)
 #define NGRP ((A / 16) + NT)
 KERNEL weight_grads(I ids, I members, I tiles, F x, F dz, F dfp, F dy, F scale, F basis, F db, F dx,
-                    F fp, float *gw, float *gc) {
+                    F fp, float *gw, float *gc, F h, F ge, F gq, F adj, F d, float *gb, float *gh) {
     int b = blockIdx.y, f = ids[b], lane = threadIdx.x;
     int slot = blockIdx.x / (NX * NY + RX * RY);
     int tile = blockIdx.x % (NX * NY + RX * RY);
@@ -211,6 +222,8 @@ KERNEL weight_grads(I ids, I members, I tiles, F x, F dz, F dfp, F dy, F scale, 
     int row = lane / 32, col = lane % 32;
     if (tile < NX * NY) {
         int d0 = 16 * (tile / NX), h0 = 32 * (tile % NX);
+        float bias = 0, e = 0, q = 0;
+        int k = h0 + col;
 #pragma unroll
         for (int p = 0; p < 4; p++) {
             int m = row + 4 * p;
@@ -226,6 +239,20 @@ KERNEL weight_grads(I ids, I members, I tiles, F x, F dz, F dfp, F dy, F scale, 
             bool ok = valid && h0 + col < NH;
             Y[0][m][col] = ok ? dz[j] : 0;
             Y[1][m][col] = ok ? dy[j] : 0;
+            // Each neuron appears exactly once in the first descriptor tile.
+            if (!d0 && ok) {
+                float v = h[j], r = adj[j];
+                bias -= dz[j];
+                e += ge[NHEADS == 1 ? b : a] * v + r;
+                if (NHEADS == 2)
+                    q += gq[a] * v + d[a] * r;
+            }
+        }
+        if (!d0 && k < NH) {
+            atomicAdd(gb + t * NH + k, bias);
+            atomicAdd(gh + NHEADS * t * NH + k, e);
+            if (NHEADS == 2)
+                atomicAdd(gh + (2 * t + 1) * NH + k, q);
         }
         __syncthreads();
         float s[4] = {};
@@ -284,33 +311,6 @@ KERNEL weight_grads(I ids, I members, I tiles, F x, F dz, F dfp, F dy, F scale, 
     }
 }
 
-KERNEL head_grads(I ids, I members, I tiles, F h, F dz, F ge, F gq, F adj, F d, float *gb,
-                  float *gh) {
-    int b = blockIdx.y, f = ids[b], slot = blockIdx.x / NX,
-        k = blockIdx.x % NX * 32 + threadIdx.x % 32;
-    int off = 3 * (f * NGRP + slot);
-    int start = tiles[off], cnt = tiles[off + 1], t = tiles[off + 2];
-    if (!cnt || k >= NH)
-        return;
-    float bias = 0, e = 0, q = 0;
-#pragma unroll
-    for (int p = 0; p < 4; p++) {
-        int m = p * 4 + threadIdx.x / 32;
-        if (m < cnt) {
-            int i = b * A + members[f * A + start + m], j = i * NH + k;
-            float v = h[j], r = adj[j];
-            bias -= dz[j];
-            e += ge[NHEADS == 1 ? b : i] * v + r;
-            if (NHEADS == 2)
-                q += gq[i] * v + d[i] * r;
-        }
-    }
-    atomicAdd(gb + t * NH + k, bias);
-    atomicAdd(gh + NHEADS * t * NH + k, e);
-    if (NHEADS == 2)
-        atomicAdd(gh + (2 * t + 1) * NH + k, q);
-}
-
 // Pass fitting parameter pointers by value. CUDA graphs capture the
 // addresses, while each replay reads the current (possibly restarted)
 // weights. Keep the two layouts used by the forward and transpose paths.
@@ -318,8 +318,25 @@ struct NetworkWeights {
     F w[NT], b[NT], heads[NT];
 };
 KERNEL pack_weights(NetworkWeights nets, F c, float *w, float *wt, float *b, float *heads,
-                    float *cr) {
+                    float *cr, float *grad, int ng, float *scratch, int ns, int *plan, int *ids,
+                    int batch) {
     int t = blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
+    // A single warp advances the device cursor. All descriptor kernels
+    // are launched after pack_weights and see the newly selected IDs.
+    if (plan && !t && i < 32) {
+        int begin = __shfl_sync(0xffffffff, !i ? plan[0] : 0, 0);
+        if (begin) {
+            for (int j = i; j < batch; j += 32)
+                ids[j] = plan[begin + j];
+            if (!i)
+                plan[0] = begin + batch < plan[1] ? begin + batch : 0;
+        }
+    }
+    int offset = t * (gridDim.x * 128) + i, stride = gridDim.x * 128 * NT;
+    for (int j = offset; j < ng; j += stride)
+        grad[j] = 0.f;
+    for (int j = offset; j < ns; j += stride)
+        scratch[j] = 0.f;
     if (i < DIM * NH) {
         float v = nets.w[t][i];
         w[t * DIM * NH + i] = v;
@@ -422,10 +439,17 @@ KERNEL adam_step(float *grad, float *carry, F parts, int count, float limit, flo
                  float eps) {
     int lane = threadIdx.x, nParts = (count + 511) / 512;
     float sum = 0;
-    for (int j = lane; j < nParts; j += 128)
-        sum += parts[j];
-    __shared__ float panel[4];
-    float norm = sqrtf(total(sum, panel));
+    if (nParts <= 32) {
+        int l = threadIdx.x % 32;
+        sum = l < nParts ? parts[l] : 0.f;
+        sum = __shfl_sync(0xffffffff, reduce(sum), 0);
+    } else {
+        for (int j = lane; j < nParts; j += 128)
+            sum += parts[j];
+        __shared__ float panel[4];
+        sum = total(sum, panel);
+    }
+    float norm = sqrtf(sum);
     bool ok = isfinite(norm);
     float scale = limit > 0 ? limit / (norm + 1e-6f) : 1.f;
     if (scale > 1)
@@ -446,21 +470,251 @@ KERNEL adam_step(float *grad, float *carry, F parts, int count, float limit, flo
         *state.steps[i] = parts[nParts + i];
     if (i >= count)
         return;
+    int p, k;
+    locate(i, p, k);
+    float x = state.weights[p][k];
+    float m0 = state.m[p][k], v0 = state.v[p][k];
     float g = grad[i] * scale;
     grad[i] = g;
     if (!ok)
         return;
-    int p, k;
-    locate(i, p, k);
     float step = parts[nParts + p];
     float corr = 1.f - powf(beta1, step), den = sqrtf(1.f - powf(beta2, step));
     float l = *lr;
-    float m = fmaf(beta1, state.m[p][k], fmaf(-beta1, g, g));
-    float v = fmaf(beta2, state.v[p][k], fmaf(-beta2, g * g, g * g));
-    float x = state.weights[p][k];
+    float m = fmaf(beta1, m0, fmaf(-beta1, g, g));
+    float v = fmaf(beta2, v0, fmaf(-beta2, g * g, g * g));
+
     x -= l * wd * x;
     state.m[p][k] = m;
     state.v[p][k] = v;
     state.weights[p][k] = x - (l / corr) * m / (sqrtf(v) / den + eps);
 }
+#endif
+#if NHEADS == 1 && NH <= 32 && DIM <= 96
+// A single warp handles both matrix-vector products for the atom.
+// For NEP the response does not depend on other atoms.
+template <bool BACK>
+__device__ void fitting(I ids, I map, F w, F wt, F bias, F heads, F scaler, F x, float *h, float *e,
+                        float *out, float *dz, float *dheads, float *dy) {
+    int a = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (a >= A)
+        return;
+    int b = blockIdx.y, i = b * A + a, t = map[ids[b] * A + a];
+    if (t < 0) {
+        for (int d = lane; d < DIM; d += 32)
+            out[i * DIM + d] = 0.f;
+        return;
+    }
+    __shared__ float panel[FIT_THREADS / 32][DIM > NH ? DIM : NH];
+    float *s = panel[threadIdx.x / 32];
+    w += t * DIM * NH;
+    wt += t * DIM * NH;
+#pragma unroll
+    for (int d = lane; d < DIM; d += 32)
+        s[d] = x[i * DIM + d] * scaler[d];
+    __syncwarp();
+    float z = 0;
+    if (lane < NH) {
+#pragma unroll 42
+        for (int d = 0; d < DIM; d++)
+            z += s[d] * w[d * NH + lane];
+    }
+    __syncwarp();
+    float energy = 0;
+    if (lane < NH) {
+        int j = i * NH + lane;
+        float head = heads[t * NH + lane];
+        float v = BACK ? h[j] : tanhf(z - bias[t * NH + lane]);
+        float slope = 1.f - v * v;
+        if (BACK) {
+            dy[j] = head * slope;
+            dheads[j] = z * slope;
+            float r = (-2.f * v * z * head + e[b] * head) * slope;
+            dz[j] = r;
+            s[lane] = r;
+        } else {
+            h[j] = v;
+            s[lane] = slope * head;
+            energy = v * head;
+        }
+    }
+    if (!BACK) {
+        energy = reduce(energy);
+        if (!lane)
+            e[i] = energy;
+    }
+    __syncwarp();
+#pragma unroll
+    for (int d = lane; d < DIM; d += 32) {
+        float v = 0;
+#pragma unroll 30
+        for (int j = 0; j < NH; j++)
+            v += wt[j * DIM + d] * s[j];
+        out[i * DIM + d] = v * scaler[d];
+    }
+}
+KERNEL fitting_fwd(I ids, I map, F w, F wt, F b, F heads, F scaler, F x, float *h, float *e,
+                   float *y) {
+    fitting<false>(ids, map, w, wt, b, heads, scaler, x, h, e, y, nullptr, nullptr, nullptr);
+}
+KERNEL fitting_back(I ids, I map, F w, F wt, F heads, F scaler, F x, float *h, float *e, float *y,
+                    float *dz, float *dheads, float *dy) {
+    fitting<true>(ids, map, w, wt, nullptr, heads, scaler, x, h, e, y, dz, dheads, dy);
+}
+#endif
+
+#if M <= 32 && NA <= 8
+// Each warp owns one center. Store both Jacobian factors in shared
+// memory instead of sending a per-pair harmonic tangent to global memory.
+template <bool BACK>
+__device__ void center_warp(I ids, I starts, I rows, I order, I pair, F geo, F g, F w, float *force,
+                            float *virial, float *ds, float *dg, int stride, int cap) {
+    constexpr int W = CENTER_THREADS / 32, N = NA;
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int b = blockIdx.y, f = ids[b], a = blockIdx.x * W + warp;
+    if (a >= A)
+        return;
+    int first = rows[f * (A + 1) + a], last = rows[f * (A + 1) + a + 1];
+    int i = b * A + a;
+    int base = starts[f];
+    __shared__ float X[W][32][N + (1 - N % 2)], DX[W][32][N + (1 - N % 2)];
+    __shared__ float H[W][32][M + (1 - M % 2)], DH[W][32][M + (1 - M % 2)];
+    __shared__ float C[W][M * N];
+    float sum[N] = {};
+#pragma unroll
+    for (int k = lane; k < M * N; k += 32)
+        C[warp][k] = w[i * M * N + k];
+    __syncwarp();
+    float v6[6] = {};
+    for (int t = first; t < last; t += 32) {
+        int count = min(32, last - t);
+        if (lane < count) {
+            int p = order[base + t + lane], r = base + p;
+            F src = geo + r;
+            float x = src[0], y = src[stride], z = src[2 * stride], inv = src[3 * stride];
+            float u = 0, v = 0, h = 0, dr = 0;
+            float u1[N] = {}, u2[N] = {};
+            F gp = g + b * cap * 2 * N + p;
+            if (BACK) {
+                int j = b * A + pair[r];
+                u = force[3 * i] - force[3 * j];
+                v = force[3 * i + 1] - force[3 * j + 1];
+                h = force[3 * i + 2] - force[3 * j + 2];
+                if (virial) {
+                    F m = virial + 9 * b;
+                    u -= x * m[0] + y * m[3] + z * m[6];
+                    v -= x * m[1] + y * m[4] + z * m[7];
+                    h -= x * m[2] + y * m[5] + z * m[8];
+                }
+                dr = (u * x + v * y + h * z) * inv;
+                u = (u - dr * (x * inv)) * inv;
+                v = (v - dr * (y * inv)) * inv;
+                h = (h - dr * (z * inv)) * inv;
+            }
+#pragma unroll
+            for (int n = 0; n < N; n++) {
+                if (BACK) {
+                    X[warp][lane][n] = gp[n * cap];
+                    DX[warp][lane][n] = gp[(N + n) * cap];
+                } else {
+                    u1[n] = gp[n * cap];
+                    u2[n] = gp[(N + n) * cap];
+                }
+            }
+            float3 d[M];
+            float harmonics[M];
+            values(x * inv, y * inv, z * inv, harmonics);
+            gradients(x * inv, y * inv, z * inv, d);
+#pragma unroll
+            for (int l = 0; l < M; l++) {
+                float bl = harmonics[l];
+                float dot = d[l].x * u + d[l].y * v + d[l].z * h;
+                if (BACK) {
+                    H[warp][lane][l] = dot;
+                    DH[warp][lane][l] = dr * bl;
+                }
+                float val = 0, deriv = 0;
+#pragma unroll
+                for (int n = 0; n < N; n++) {
+                    float weight = C[warp][l * N + n];
+                    if (BACK) {
+                        u1[n] += weight * dot;
+                        u2[n] += weight * (dr * bl);
+                    } else {
+                        val += weight * u1[n];
+                        deriv += weight * u2[n];
+                    }
+                }
+                if (!BACK) {
+                    dr += deriv * bl;
+                    u += val * d[l].x;
+                    v += val * d[l].y;
+                    h += val * d[l].z;
+                }
+            }
+            if (BACK) {
+                float *out = dg + b * cap * 2 * N + p;
+#pragma unroll
+                for (int n = 0; n < N; n++) {
+                    out[n * cap] = u1[n];
+                    out[(N + n) * cap] = u2[n];
+                }
+            } else {
+                float proj = dr - (u * x + v * y + h * z) * inv * inv;
+                u = (u + proj * x) * inv;
+                v = (v + proj * y) * inv;
+                h = (h + proj * z) * inv;
+                reinterpret_cast<float4 *>(force)[b * cap + p] = make_float4(u, v, h, 0.f);
+                if (virial) {
+                    v6[0] -= x * u;
+                    v6[1] -= y * v;
+                    v6[2] -= z * h;
+                    v6[3] -= x * v;
+                    v6[4] -= y * h;
+                    v6[5] -= z * u;
+                }
+            }
+        }
+        if (BACK) {
+            __syncwarp();
+            if (lane < M) {
+#pragma unroll 3
+                for (int k = 0; k < count; k++) {
+                    float v = H[warp][k][lane], q = DH[warp][k][lane];
+#pragma unroll
+                    for (int n = 0; n < N; n++) {
+                        sum[n] += X[warp][k][n] * v;
+                        sum[n] += DX[warp][k][n] * q;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    }
+    if (BACK) {
+        if (lane < M) {
+#pragma unroll
+            for (int n = 0; n < N; n++)
+                ds[(i * M + lane) * N + n] = sum[n];
+        }
+    } else if (virial) {
+#pragma unroll
+        for (int k = 0; k < 6; k++) {
+            float v = reduce(v6[k]);
+            if (!lane)
+                virial[9 * i + 3 * (k % 3) + (k % 3 + (k >= 3)) % 3] = v;
+        }
+    }
+}
+KERNEL center_force(I ids, I starts, I rows, I order, I pair, F geo, F g, F w, float *force,
+                    float *virial, int stride, int cap) {
+    center_warp<false>(ids, starts, rows, order, pair, geo, g, w, force, virial, nullptr, nullptr,
+                       stride, cap);
+}
+KERNEL center_back(I ids, I starts, I rows, I order, I pair, F geo, F g, F w, float *force,
+                   float *virial, float *ds, float *dg, int stride, int cap) {
+    center_warp<true>(ids, starts, rows, order, pair, geo, g, w, force, virial, ds, dg, stride,
+                      cap);
+}
+
 #endif
