@@ -29,24 +29,25 @@ qnep-train --help
 - `charge` 表示整帧总电荷，省略时按 0 处理。带电体系请逐帧填写。
 - 如需拟合维里，在每帧提供含 9 个分量的 `virial`（eV）。也可提供 `stress`（eV/Å³）。没有维里标签时将 `lambda_v` 设为 0。
 
-以下是 Si/O 体系的 `nep.in` 起点，便于先用一轮训练检查流程。
+以下是 Si/O 体系的 `nep.in` 示例。单卡训练时每批最多取 4 帧，共训练 600 轮。首次检查流程时，可暂时将 `epoch 600` 改为 `epoch 1`。
 
 ```text
 type 2 Si O
 model qnep3
-cutoff 4.5 3.7
-n_max 4 3
-basis_size 5 4
-l_max 3 2 0
-neuron 32
+cutoff 5 4
+#l_max 4 2 0
+#neuron 30
 lambda_e 1.0
 lambda_f 1.0
-lambda_v 0.0
+lambda_v 0.1
 lambda_q 0.1
 lr 0.001
 stage2 0
-epoch 1
+batch 4
+epoch 600
 ```
+
+以 `#` 开头的两行是注释。保留注释时，TorchNEP 1.0.7 使用默认值 `l_max 4 1 0` 和 `neuron 30`。本训练器对 `l_max 4 2 0` 和 `l_max 4 1 0` 的处理相同，都会启用四体描述符 `q_222`。
 
 换体系时修改 `type` 的元素数量和元素列表，例如 `type 3 Li P S`。按体系和验证结果选取截断半径、网络大小与损失权重。要使用 QNEP2，改为 `model qnep2`。正式训练时把 `epoch` 改为计划的总轮数。
 
