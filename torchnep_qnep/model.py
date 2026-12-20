@@ -13,11 +13,10 @@ The defining feature (and the reason forces need special care): the charges
 depend on the descriptors, which depend on positions.  With ``D_real,i =
 dE_elec/dq_i`` the chain rule folds into the existing descriptor force sum as
 
-    Fp_eff[d] = Fp[d] + charge_derivative[d] * D_real          (per atom)
+    Fp_eff[d] = Fp[d] + charge_derivative[d] * (D_real - mean(D_real))
 
-so the whole electrostatic model costs one extra scalar per atom plus one
-Ewald sweep — exactly as in GPUMD.  here that is obtained for free by letting
-autograd differentiate through the Ewald term.
+The mean is over the current structure because its total charge is fixed.
+Ordinary NEP uses only the energy head and skips electrostatics.
 
 The class subclasses :class:`torchnep.model.NEPModel`, so all descriptor
 machinery, cached-basis powers, analytical forces, ZBL and neighbour lists are
@@ -333,20 +332,25 @@ class QNEPModel(NEPModel):
     config : dict
         Output of :func:`torchnep.data.parse_nep_in`, plus the qNEP-specific
         keys this package adds (see :mod:`torchnep_qnep.parse`):
-        ``charge_mode`` (2 or 3).
+        ``charge_mode`` (0, 2 or 3).
     """
 
-    CHARGE_MODE_NAME = {2: "qnep2", 3: "qnep3"}
+    CHARGE_MODE_NAME = {0: "nep", 2: "qnep2", 3: "qnep3"}
 
     def __init__(self, config: dict):
         super().__init__(config)
         charge_mode = int(config.get("charge_mode", 3))
-        if charge_mode not in (2, 3):
+        if charge_mode not in self.CHARGE_MODE_NAME:
             raise ValueError(
                 f"charge_mode {charge_mode} not supported by torchnep_qnep "
-                f"(implemented: 2 = qnep2, 3 = qnep3)")
+                f"(implemented: 0 = nep, 2 = qnep2, 3 = qnep3)")
         self.charge_mode = charge_mode
         self.model_name = self.CHARGE_MODE_NAME[charge_mode]
+
+        if not charge_mode:
+            # Keep NEPModel's one-output fitting networks and shared bias.
+            self.register_buffer("energy_reference", torch.zeros(self.num_types))
+            return
 
         # Replace the energy-only nets with the dual-output (E, q) nets.
         # ``charge_init`` breaks the q == 0 symmetry point (see ChargeFittingNet).
@@ -382,7 +386,8 @@ class QNEPModel(NEPModel):
     # ------------------------------------------------------------------
     def num_qnep_parameters(self) -> int:
         """Size of the ``@ parameters`` block (must match GPUMD's layout)."""
-        ann = self.num_types * self.num_neurons * (self.dim + 3) + 2
+        heads = 2 if self.charge_mode else 1
+        ann = self.num_types * self.num_neurons * (self.dim + 1 + heads) + heads
         c2 = (self.n_max_radial + 1) * (self.basis_size_radial + 1)
         c3 = ((self.n_max_angular + 1) * (self.basis_size_angular + 1)
               if self.c_param_3 is not None else 0)
@@ -413,10 +418,18 @@ class QNEPModel(NEPModel):
         oh = torch.nn.functional.one_hot(at, T).to(q_scaled.dtype)  # (N, T)
         W0 = (oh @ w0s.reshape(T, -1)).view(-1, self.dim, self.num_neurons)
         B0 = oh @ b0s
-        W1 = (oh @ w1s.reshape(T, -1)).view(-1, 2, self.num_neurons)
+        W1 = (oh @ w1s.reshape(T, -1)).view(-1, 2 if self.charge_mode else 1, self.num_neurons)
 
         h = torch.tanh(torch.bmm(q_scaled.unsqueeze(1), W0).squeeze(1) - B0)
-        w1_e, w1_q = W1[:, 0], W1[:, 1]
+        w1_e = W1[:, 0]
+        if not self.charge_mode:
+            energy = (h * w1_e).sum(-1) - self.b1
+            fp = None
+            if need_forces:
+                slope = w1_e * (1.0 - h * h)
+                fp = torch.bmm(W0, slope.unsqueeze(-1)).squeeze(-1) * self.q_scaler
+            return energy, torch.zeros_like(energy), None, fp, w1_e, None
+        w1_q = W1[:, 1]
         Ei = (h * w1_e).sum(-1)
         qi = (h * w1_q).sum(-1)
         if not need_forces:
@@ -485,56 +498,25 @@ class QNEPModel(NEPModel):
         pos_w = batch["positions"]
         struct_idx = batch["struct_idx"]
         num_structures = batch["num_structures"]
-        # The Ewald block always builds its own graph: the explicit Coulomb
-        # force and the charge response both come from differentiating it, and
-        # ZBL only gets positional gradients through this path.  enable_grad()
-        # keeps that working inside an enclosing torch.no_grad() (evaluation).
-        # ---- total-charge projection (GPUMD enforce_nep_total_charge) ----
-        # Every structure's charges are shifted so sum_i q_i equals the
-        # reference exactly before the electrostatics.  The energy is
-        # invariant under a uniform shift, but the PROJECTION removes the
-        # uniform charge mode from the gradient: without it the k->0 modes
-        # drive all charges up together and training diverges.  Expressed as
-        # a differentiable translation, so autograd also produces GPUMD's
-        # ``D_real -= mean(D_real)`` chain-rule correction for free.
-        ambient_grad = torch.is_grad_enabled()
-        # Everything below stays inside enable_grad() so evaluation under
-        # torch.no_grad() still produces the charge/position derivatives the
-        # force assembly needs.
-        with torch.enable_grad():
-            q_sum = torch.zeros(num_structures, dtype=dtype, device=device)
-            q_sum = q_sum.index_add(0, struct_idx, qi)
-            q_cnt = torch.zeros(num_structures, dtype=dtype, device=device)
-            q_cnt = q_cnt.index_add(0, struct_idx,
-                                    torch.ones_like(qi))
-            shift = ((batch["charge"] - q_sum) / q_cnt)[struct_idx]   # (N,)
+        if not self.charge_mode:
+            Fp_eff = Fp
+            E_elec = Ei.new_zeros(num_structures)
+        else:
+            # GPUMD projects the charges, then its derivatives. The
+            # second projection is also required for validation and MD.
+            q_sum = qi.new_zeros(num_structures).index_add(0, struct_idx, qi)
+            q_cnt = batch["natoms"].to(dtype)
+            shift = ((batch["charge"] - q_sum) / q_cnt)[struct_idx]
             q_elec = qi + shift
-
-            if need_forces and ambient_grad:
-                # Analytic first derivatives (see _Ewald.forward): no second
-                # autograd sweep.  Both stay differentiable w.r.t. the network
-                # weights, which is all the force loss needs.
-                E_elec, W_elec, D_real0, F_elec = self.ewald(
-                    pos_w, q_elec, ktab, ktab_off, batch_kidx, batch_koff,
-                    struct_idx, num_structures, batch["struct_offsets"],
-                    batch["natoms"], analytic_grads=True)
-                # DDP: charge translation dq_i = (Q_ref - sum q)/N must be
-                # carried into dE/dq (GPUMD's subtract_nep_charge_derivative_mean).
-                D_real = D_real0 - (D_real0.new_zeros(num_structures)
-                                    .index_add(0, struct_idx, D_real0)
-                                    / q_cnt)[struct_idx]
-                g_pos = -F_elec
-            else:
-                pos_w = pos_w.detach().requires_grad_(True)
-                E_elec, W_elec = self.ewald(
-                    pos_w, q_elec, ktab, ktab_off, batch_kidx, batch_koff,
-                    struct_idx, num_structures, batch["struct_offsets"],
-                    batch["natoms"])
-                if need_forces:
-                    D_real, g_pos = torch.autograd.grad(
-                        E_elec.sum(), [q_elec, pos_w], create_graph=False)
+            electro = self.ewald(
+                pos_w, q_elec, ktab, ktab_off, batch_kidx, batch_koff,
+                struct_idx, num_structures, batch["struct_offsets"],
+                batch["natoms"], analytic_grads=need_forces)
+            E_elec, W_elec = electro[:2]
             if need_forces:
-                Fp_eff = Fp + qp * D_real.unsqueeze(-1)
+                D_real, F_elec = electro[2:]
+                mean = D_real.new_zeros(num_structures).index_add(0, struct_idx, D_real) / q_cnt
+                Fp_eff = Fp + qp * (D_real - mean[struct_idx]).unsqueeze(-1)
 
         # ---------------- short-range + ZBL terms ----------------
         Ei_total = Ei
@@ -574,10 +556,9 @@ class QNEPModel(NEPModel):
                 g_extra_ang=g_zbl,
             )
 
-        if forces is not None:
-            F_explicit = -g_pos                                   # (N, 3)
-            forces = forces + F_explicit
-        if virial is not None:
+        if self.charge_mode and forces is not None:
+            forces = forces + F_elec
+        if self.charge_mode and virial is not None:
             # ``out["virial"]`` is PER ATOM (it is summed over the structure by
             # the trainer / predictor), while the Ewald block returns one
             # tensor per STRUCTURE.  Share it equally over the structure's
@@ -595,8 +576,9 @@ class QNEPModel(NEPModel):
         # (the network learns the residual; energy_reference carries the
         # per-element offset, so the two are ADDED).
         e_ref = self.energy_reference[batch["atom_types"]]
-        Etot = Etot + torch.zeros(num_structures, dtype=dtype, device=device).scatter_add_(
-            0, struct_idx, e_ref)
+        # Sum the large per-element offsets in double precision, as in GPUMD.
+        ref_sum = e_ref.new_zeros(num_structures, dtype=torch.float64)
+        Etot = Etot + ref_sum.scatter_add_(0, struct_idx, e_ref.double()).to(dtype)
         Etot = Etot + E_elec
 
         return {"Ei": Ei_total, "Etot": Etot, "q": qi, "E_elec": E_elec,
@@ -639,9 +621,9 @@ class QNEPModel(NEPModel):
         Layout verified against GPUMD's ``write_nep_header`` +
         ``bind_parameters`` (``src/main_nep/nep_charge/nep_charge.cu``)::
 
-            per type t:  w0 (neurons, dim)  b0 (neurons)  w1 (2, neurons)
-            globals   :  sqrt_epsilon_inf   b1
-            descriptor:  c2 then c3, as (n+1, basis+1, T, T)
+            per type t:  w0 (neurons, dim)  b0 (neurons)  w1 (heads, neurons)
+            globals   :  [sqrt_epsilon_inf for qNEP only]   b1
+            descriptor:  c2 then c3, as (T, T, n+1, basis+1)
             @ parameters N   /  @ q_scaler dim
         """
         if max_NN_radial <= 0 or max_NN_angular <= 0:
@@ -655,8 +637,10 @@ class QNEPModel(NEPModel):
         lines.append(f"nep {self.num_types} " + " ".join(self.type_names))
         lines.append("format_version 1")
         lines.append(f"model {self.model_name}")
-        lines.append(f"cutoff {_fmt(self.rc_radial)} {_fmt(self.rc_angular)} "
-                     f"{max_NN_radial} {max_NN_angular}")
+        pairs = ([(self.rc_radial, self.rc_angular)] if self.rc_radial_per_type is None
+                 else zip(self.rc_radial_per_type, self.rc_angular_per_type))
+        radii = " ".join(f"{_fmt(r)} {_fmt(a)}" for r, a in pairs)
+        lines.append(f"cutoff {radii} {max_NN_radial} {max_NN_angular}")
         lines.append(f"n_max {self.n_max_radial} {self.n_max_angular}")
         lines.append(f"basis_size {self.basis_size_radial} "
                      f"{self.basis_size_angular}")
@@ -679,18 +663,12 @@ class QNEPModel(NEPModel):
 
         params: List[np.ndarray] = []
         for net in self.fitting_nets:
-            # GPUMD's ANN input is  x[d] = descr[d] * q_scaler[d]  with the
-            # descriptors in ITS angular order, so the weight rows have to be
-            # permuted together with q_scaler (perm maps ours -> GPUMD's).
             params.append(net.w0.detach().cpu().numpy().T.reshape(-1))
             params.append(net.b0.detach().cpu().numpy().reshape(-1))
             params.append(net.w1.detach().cpu().numpy().reshape(-1))
-        params.append(self.sqrt_epsilon_inf.detach().cpu().numpy().reshape(1))
+        if self.charge_mode:
+            params.append(self.sqrt_epsilon_inf.detach().cpu().numpy().reshape(1))
         params.append(self.b1.detach().cpu().numpy().reshape(1))
-        # GPUMD's get_c_index order is (t1, t2, n, k):
-        #   index = ((t1*T + t2)*(n_max+1) + n)*(basis+1) + k
-        # while NEPModel keeps (T, T, basis+1, n_max+1) — the last two axes
-        # are swapped relative to the file.
         # GPUMD's get_c_index order is (t1, t2, n, k), and torch's ops'
         # contraction reads c_param as (T, T, n_max+1, basis+1) as well
         # (its docstring says otherwise, but _scatter_contraction_loop
@@ -810,29 +788,36 @@ def _read_blocks(path: str) -> Tuple[List[str], Dict[str, np.ndarray]]:
     """Split a ``format_version 1`` model file into header fields and blocks."""
     fields: List[str] = []
     blocks: Dict[str, List[float]] = {}
+    sizes = {}
     current = None
     with open(path) as f:
         for raw in f:
-            line = raw.strip()
+            line = raw.split("#", 1)[0].strip()
             if not line:
                 continue
             if line.startswith("@"):
                 parts = line[1:].split()
+                if len(parts) != 2 or parts[0] in blocks:
+                    raise ValueError(f"{path}: invalid or duplicate block {line}")
                 current = parts[0]
+                sizes[current] = int(parts[1])
                 blocks[current] = []
-                continue
-            if current is not None:
-                try:
-                    blocks[current].append(float(line))
-                    continue
-                except ValueError:
-                    current = None
-            fields.append(line)
+            elif current is not None:
+                blocks[current].extend(map(float, line.split()))
+            else:
+                fields.append(line)
+    if not fields or not fields[0].startswith("nep ") or "format_version 1" not in fields:
+        raise ValueError(f"{path}: expected a GPUMD format_version 1 model")
+    if not {"parameters", "q_scaler"}.issubset(blocks):
+        raise ValueError(f"{path}: missing parameters or q_scaler block")
+    for name, count in sizes.items():
+        if len(blocks[name]) != count:
+            raise ValueError(f"{path}: expected {count} entries in {name}")
     return fields, {k: np.asarray(v, dtype=np.float64) for k, v in blocks.items()}
 
 
 def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
-    """Load a qnep2/qnep3 ``nep.txt`` written by GPUMD or :meth:`save_qnep_txt`.
+    """Load a nep/qnep2/qnep3 ``nep.txt`` written by GPUMD or :meth:`save_qnep_txt`.
 
     ``config`` may be given to override architecture hyper-parameters; by
     default everything is read from the file header.
@@ -847,14 +832,17 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
             cfg["type_names"] = parts[2:2 + int(parts[1])]
         elif key == "model":
             name = parts[1].lower()
-            cfg["charge_mode"] = {"qnep2": 2, "qnep3": 3}.get(name)
+            cfg["charge_mode"] = {"nep": 0, "qnep2": 2, "qnep3": 3}.get(name)
             if cfg["charge_mode"] is None:
-                raise ValueError(f"{path}: model '{parts[1]}' is not qnep2/qnep3")
+                raise ValueError(f"{path}: model '{parts[1]}' is not nep/qnep2/qnep3")
         elif key == "cutoff":
             vals = [float(x) for x in parts[1:]]
-            cfg["cutoff_radial"], cfg["cutoff_angular"] = vals[0], vals[1]
-            cfg["cutoff_radial_per_type"] = None
-            cfg["cutoff_angular_per_type"] = None
+            if len(vals) not in (4, 2 * cfg["num_types"] + 2):
+                raise ValueError(f"{path}: invalid cutoff field")
+            radial, angular = vals[:-2:2], vals[1:-2:2]
+            cfg["cutoff_radial"], cfg["cutoff_angular"] = max(radial), max(angular)
+            cfg["cutoff_radial_per_type"] = radial if len(radial) > 1 else None
+            cfg["cutoff_angular_per_type"] = angular if len(angular) > 1 else None
         elif key == "n_max":
             cfg["n_max_radial"], cfg["n_max_angular"] = int(parts[1]), int(parts[2])
         elif key == "basis_size":
@@ -874,6 +862,11 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
                 cfg["zbl"] = rc_outer
                 if len(parts) > 3:
                     cfg["typewise_cutoff_zbl_factor"] = float(parts[3])
+    if "charge_mode" not in cfg:
+        raise ValueError(f"{path}: missing model field")
+    if cfg.pop("_zbl_flexible", False):
+        cfg["zbl_flexible"] = blocks["zbl_parameters"].reshape(-1, 10)
+        cfg["zbl"] = float(cfg["zbl_flexible"][:, 1].max())
     if config:
         cfg.update(config)
     cfg.setdefault("neuron", 30)
@@ -887,6 +880,8 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
     n = model.num_neurons
     d = model.dim
     p = blocks["parameters"]
+    if len(p) != model.num_qnep_parameters() or len(blocks["q_scaler"]) != d:
+        raise ValueError(f"{path}: incorrect parameter or q_scaler count for {model.model_name}")
     idx = 0
 
     def take(k):
@@ -899,14 +894,14 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
         # file is (neurons, dim) in GPUMD's descriptor order -> ours
         net.w0.data.copy_(take(n * d).reshape(n, d).T.float())
         net.b0.data.copy_(take(n).float())
-        net.w1.data.copy_(take(2 * n).reshape(2, n).float())
-    model.sqrt_epsilon_inf.data.copy_(take(1).float()[0])
+        net.w1.data.copy_(take(net.w1.numel()).reshape_as(net.w1).float())
+    if model.charge_mode:
+        model.sqrt_epsilon_inf.data.copy_(take(1).float()[0])
     model.b1.data.copy_(take(1).float()[0])
     # Descriptor coefficients: GPUMD stores them as
     #   c[((t1*T + t2)*(n_max+1) + n)*(basis+1) + k]
     # (get_c_index: type pair outer, then n, then basis k), i.e. shape
-    # (T, T, n_max+1, basis+1).  NEPModel keeps (T, T, basis+1, n_max+1), so
-    # the last two axes are swapped — NOT a full reversal.
+    # (T, T, n_max+1, basis+1), matching TorchNEP.
     n2 = (model.n_max_radial + 1) * (model.basis_size_radial + 1)
     model.c_param_2.data.copy_(
         take(n2 * t * t).reshape(t, t, model.n_max_radial + 1,

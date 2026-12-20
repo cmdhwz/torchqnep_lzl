@@ -112,8 +112,12 @@ class QNEPDataStore(StreamDataStore):
         has_bec = any("bec" in s for s in structures)
         super().__init__(structures, device, dtype, config=config,
                          neighbor_mode=neighbor_mode)
-        self.charge = charges
-        self.has_charge_flag = True
+        self.has_charge_flag = bool(config["charge_mode"])
+        self.charge = charges if self.has_charge_flag else [0.] * len(charges)
+        if not self.has_charge_flag:
+            self.has_bec = False
+            self.max_nk = 0
+            return
         self.has_bec = has_bec
 
         self.ktab_cache = KTableCache(config["cutoff_radial"],
@@ -151,6 +155,13 @@ class QNEPDataStore(StreamDataStore):
         indices = staged["idx_t"].tolist()
 
         dev = self.device
+        batch["struct_offsets"] = torch.tensor(
+            np.concatenate([[0], np.cumsum(self._nat[indices])[:-1]]),
+            dtype=torch.int64, device=dev)
+        if not self.has_charge_flag:
+            batch.update(ktab=None, ktab_off=None, batch_kidx=None, batch_koff=None,
+                         charge=torch.zeros(len(indices), dtype=self.dtype, device=dev))
+            return batch
         batch["batch_koff"] = torch.tensor(
             [self.num_k[self.kids[i]] for i in indices],
             dtype=torch.int64, device=dev)
@@ -183,9 +194,6 @@ class QNEPDataStore(StreamDataStore):
         batch["batch_kidx"] = None
         batch["charge"] = torch.tensor(
             [self.charge[i] for i in indices], dtype=self.dtype, device=dev)
-        batch["struct_offsets"] = torch.tensor(
-            np.concatenate([[0], np.cumsum(self._nat[indices])[:-1]]),
-            dtype=torch.int64, device=dev)
         return batch
 
 
@@ -236,6 +244,16 @@ def compute_total_charge_residual(structure_charges, struct_idx, q_atoms,
 
 
 def training_structures(frames, cfg, mode):
+    # TorchNEP preprocessing retains energy, forces and virial but drops Q.
+    structures = _build_structures(frames, cfg, mode)
+    if cfg["charge_mode"]:
+        for structure, frame in zip(structures, frames):
+            if "charge" in frame:
+                structure["charge"] = frame["charge"]
+    return structures
+
+
+def _build_structures(frames, cfg, mode):
     """Build compact lists in TorchNEP order without a dense N*N*images array."""
     from torchnep.train import preprocess_structures
     from torchnep.data import cutoff_pair_table, pair_cutoff_np, image_repeats
@@ -255,7 +273,7 @@ def training_structures(frames, cfg, mode):
         if count > 1:
             blocks = [(frames[i:i+8], cfg, mode) for i in range(0, len(frames), 8)]
             with make_preproc_pool(count) as pool:
-                parts = pool.starmap(training_structures, blocks, chunksize=1)
+                parts = pool.starmap(_build_structures, blocks, chunksize=1)
             return [s for part in parts for s in part]
 
     radial, angular = cfg["cutoff_radial"], cfg["cutoff_angular"]

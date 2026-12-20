@@ -22,7 +22,7 @@ import sys
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Fast qNEP2 and qNEP3 trainer on top of TorchNEP",
+        description="GPUMD NEP4, qNEP2 and qNEP3 training with TorchNEP",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--config", default="nep.in", help="nep.in file")
     p.add_argument("--data", default="train.xyz", help="training extxyz")
@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--restart", action="store_true",
                    help="resume from <output>/checkpoint.pt")
     p.add_argument("--finetune-from", default=None,
-                   help="initialise from a qNEP nep.txt")
+                   help="initialise from a GPUMD nep.txt")
     p.add_argument("--time-budget", type=float, default=None,
                    help="wall-clock budget in seconds (e.g. 3600 = 1 hour)")
     p.add_argument("--dtype", default="float32", choices=("float32", "float64"))
@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-legacy", dest="export_legacy",
                    action="store_true", default=None,
                    help="also write nep4_charge2 copies (*_legacy.txt) for "
-                        "gpumd-wpe; on by default for model qnep2")
+                        "gpumd-wpe; on by default for qnep2 with energy_reference 0")
     p.add_argument("--no-export-legacy", dest="export_legacy",
                    action="store_false", help="do not write legacy copies")
     p.add_argument("--predict", default=None, metavar="NEP_TXT",
@@ -66,7 +66,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     from .predict import predict_qnep
     if args.predict:
-        rmse = predict_qnep(args.predict, args.data, output_dir=args.output)
+        rmse = predict_qnep(args.predict, args.data, output_dir=args.output,
+                            dtype=args.dtype, device=args.device)
         print(json.dumps(rmse, indent=2))
         return 0
 

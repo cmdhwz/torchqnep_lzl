@@ -1,10 +1,11 @@
-"""``nep.in`` parsing for the qNEP trainer.
+"""``nep.in`` parsing for NEP and qNEP training.
 
 Reuses :func:`torchnep.data.parse_nep_in` for every keyword TorchNEP already
 knows (type/cutoff/n_max/basis_size/l_max/neuron/zbl/lambda_*/lr/batch/epoch/...)
 and adds the qNEP + two-step keywords TorchNEP rejects:
 
-    model qnep3                # or: charge_mode 3   (qnep2 also accepted)
+    model nep                  # ordinary NEP4
+    model qnep3                # choose qnep2 or qnep3 for TorchNEP
     lambda_q 0.1               # weight of the total-charge residual RMSE
     type_weight 5 1 1 1 1 5    # force-loss weight per element (GPUMD keyword)
 
@@ -75,18 +76,16 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
             parts = line.split()
             key = parts[0].lower()
             try:
-                if key == "model":
-                    name = parts[1].lower()
-                    if name not in ("qnep2", "qnep3"):
-                        raise ValueError(
-                            f"model '{parts[1]}' is not supported — use "
-                            f"'model qnep3' (or qnep2)")
-                    extras["charge_mode"] = {"qnep2": 2, "qnep3": 3}[name]
-                elif key == "charge_mode":
-                    mode = int(parts[1])
-                    if mode not in (2, 3):
-                        raise ValueError(
-                            "charge_mode must be 2 (qnep2) or 3 (qnep3)")
+                if key in ("model", "charge_mode"):
+                    if len(parts) != 2 or "charge_mode" in extras:
+                        raise ValueError("specify one model or charge_mode")
+                    if key == "model":
+                        modes = {"nep": 0, "nep4": 0, "qnep2": 2, "qnep3": 3}
+                        mode = modes.get(parts[1].lower())
+                    else:
+                        mode = int(parts[1])
+                    if mode not in (0, 2, 3):
+                        raise ValueError("use model nep, qnep2 or qnep3 (charge_mode 0, 2 or 3)")
                     extras["charge_mode"] = mode
                 elif key == "lambda_q":
                     extras["lambda_q"] = float(parts[1])
@@ -129,14 +128,29 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
     try:
         with os.fdopen(fd, "w") as f:
             f.write(_strip_qnep_lines(path))
-        config = parse_nep_in(tmp)
+        try:
+            config = parse_nep_in(tmp)
+        except ValueError as exc:
+            raise ValueError(str(exc).replace(os.path.basename(tmp), str(path))) from None
     finally:
         os.unlink(tmp)
 
     config.update(extras)
 
     # ---- defaults --------------------------------------------------------
-    config.setdefault("charge_mode", 3)
+    # GPUMD's model-free nep.in selects ordinary NEP. Retain the old
+    # qNEP shorthand when an explicit charge option is present.
+    charge_keys = {"lambda_q", "charge_init", "flip_charge"}
+    config.setdefault("charge_mode", 3 if charge_keys.intersection(extras) else 0)
+    _check_gpumd_layout(config)
+    if config["charge_mode"] and config.get("zbl_flexible") is not None:
+        raise ValueError("GPUMD qNEP requires a numeric ZBL radius")
+    if config["charge_mode"] and config.get("cutoff_radial_per_type") is not None:
+        raise ValueError("GPUMD qNEP supports only uniform cutoffs")
+    if not config["charge_mode"]:
+        if config.get("lambda_q", 0) != 0:
+            raise ValueError("model nep has no charges: omit lambda_q or set lambda_q 0")
+        config["lambda_q"] = 0.0
     config.setdefault("lambda_q", 0.1)          # GPUMD's lambda_q default
     config.setdefault("flip_charge", False)
     config.setdefault("stage2_batch_size", None)
@@ -156,9 +170,27 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
     return config
 
 
+def _check_gpumd_layout(cfg):
+    """Check master format_version 1 limits before launching training."""
+    for key, low, high in (("n_max_radial", 0, 15), ("n_max_angular", 0, 14),
+                           ("basis_size_radial", 0, 16), ("basis_size_angular", 0, 16),
+                           ("neuron", 1, 300)):
+        if not low <= cfg[key] <= high:
+            raise ValueError(f"GPUMD requires {low} <= {key} <= {high}")
+    if not 3 <= cfg["cutoff_angular"] <= cfg["cutoff_radial"] <= 100:
+        raise ValueError("GPUMD requires 3 <= angular cutoff <= radial cutoff <= 100")
+    lm = cfg["l_max"]
+    if (not 3 <= len(lm) <= 7 or not 2 <= lm[0] <= 8 or lm[1] not in (0, 1, 2)
+            or any(v not in (0, 1) for v in lm[2:])):
+        raise ValueError("Invalid GPUMD l_max, expected e.g. l_max 4 2 0")
+    angular = (cfg["n_max_angular"] + 1) * (lm[0] + sum(v > 0 for v in lm[1:]))
+    if angular > 135 or angular + cfg["n_max_radial"] + 1 > 150:
+        raise ValueError("GPUMD allows up to 135 angular and 150 total descriptors")
+
+
 def describe(config: dict) -> str:
     """One-line summary of the architecture (for logs)."""
-    mode = {2: "qnep2", 3: "qnep3"}.get(config.get("charge_mode"), "?")
+    mode = {0: "nep", 2: "qnep2", 3: "qnep3"}.get(config.get("charge_mode"), "?")
     return (f"{mode}, {config['num_types']} types {config['type_names']}, "
             f"cutoff {config['cutoff_radial']}/{config['cutoff_angular']} A, "
             f"n_max {config['n_max_radial']}/{config['n_max_angular']}, "

@@ -1,6 +1,16 @@
 # torchqnep
 
-基于 [TorchNEP](https://github.com/mushroomfire/torchnep) 的独立 QNEP2 / QNEP3 训练器。使用 PyTorch 和 AdamW 拟合能量、力、维里和体系总电荷，支持单卡 CUDA 加速、CPU 训练和多卡 DDP。项目与官方 WPT 独立。
+同一条命令可以训练普通 NEP4、QNEP2 和 QNEP3。请在 `nep.in` 中明确指定模型。
+
+三种模型共用本项目的 PyTorch + [TorchNEP](https://github.com/mushroomfire/torchnep) 训练器，使用 AdamW 和解析力。可在 CPU、单张 NVIDIA GPU 或多 GPU 上训练。单卡加速使用项目内的 CUDA 内核，无需外部训练程序。
+
+| 配置 | 网络输出 | 静电项 |
+| --- | --- | --- |
+| `model nep` | 原子能量 | 无 |
+| `model qnep2` | 原子能量和电荷 | 倒空间 Ewald |
+| `model qnep3` | 原子能量和电荷 | 倒空间 Ewald 和自能修正 |
+
+导出 GPUMD `format_version 1` 势文件。已在 [GPUMD master 13d9db3](https://github.com/brucefan1983/GPUMD/commit/13d9db3d3b74a5a204bfc7caf0307105cb0c2a5c) 上分别运行 `nep` 预测和 `gpumd` 单步静态计算。适用范围为三维周期体系和上述三种势。训练不调用 GPUMD 的 SNES。
 
 仓库只提供代码和使用说明。请自备带参考标签的周期性结构数据。
 
@@ -14,7 +24,7 @@ python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda
 qnep-train --help
 ```
 
-只用 CPU 时可改用 `python -m pip install .`。如果找不到 `qnep-train` 命令，可以用 `python -m torchnep_qnep` 代替。
+只用 CPU 训练时可改用 `python -m pip install .`。如果找不到 `qnep-train` 命令，可以用 `python -m torchnep_qnep` 代替。
 
 单卡加速使用 NVRTC 在运行时编译 CUDA 内核。已验证的组合为 Linux、NVIDIA TITAN V、PyTorch 2.12.1+cu126、TorchNEP 1.0.7、cuda-bindings 12.9.4 和 SciPy 1.16.1。
 
@@ -26,30 +36,35 @@ qnep-train --help
 
 - 帧头中的 `Lattice` 是按行排列的 3×3 晶胞矩阵，单位为 Å。`energy` 是整帧总能量，单位为 eV。
 - 使用 `Properties=species:S:1:pos:R:3:forces:R:3` 时，每行依次是元素、三维坐标（Å）和三个力分量（eV/Å）。
-- `charge` 表示整帧总电荷，省略时按 0 处理。带电体系请逐帧填写。
+- 对于 QNEP，`charge` 表示整帧总电荷，省略时按 0 处理。带电体系请逐帧填写。
 - 如需拟合维里，在每帧提供含 9 个分量的 `virial`（eV）。也可提供 `stress`（eV/Å³）。没有维里标签时将 `lambda_v` 设为 0。
 
-以下是 Si/O 体系的 `nep.in` 示例。单卡训练时每批最多取 4 帧，共训练 600 轮。首次检查流程时，可暂时将 `epoch 600` 改为 `epoch 1`。
+### 普通 NEP 配置
+
+将以下内容保存为 `nep.in`。更换体系时按数据修改元素数量和顺序。初次检查可以先设 `epoch 1`。普通 NEP 只拟合能量、力和维里，训练时忽略帧中的电荷标签。
 
 ```text
 type 2 Si O
-model qnep3
+model nep
 cutoff 5 4
 #l_max 4 2 0
 #neuron 30
 lambda_e 1.0
 lambda_f 1.0
 lambda_v 0.1
-lambda_q 0.1
 lr 0.001
 stage2 0
 batch 4
 epoch 600
 ```
 
-以 `#` 开头的两行是注释。保留注释时，TorchNEP 1.0.7 使用默认值 `l_max 4 1 0` 和 `neuron 30`。本训练器对 `l_max 4 2 0` 和 `l_max 4 1 0` 的处理相同，都会启用四体描述符 `q_222`。
+若使用两阶段训练，请设 `stage2 1`。例如，`start_stage2 300` 表示完成前 300 轮后切换。用 `stage2_lr` 和 `stage2_lambda_e`、`stage2_lambda_f`、`stage2_lambda_v` 指定第二阶段学习率和损失权重。
 
-换体系时修改 `type` 的元素数量和元素列表，例如 `type 3 Li P S`。按体系和验证结果选取截断半径、网络大小与损失权重。要使用 QNEP2，改为 `model qnep2`。正式训练时把 `epoch` 改为计划的总轮数。
+### QNEP 配置
+
+把普通 NEP 示例的 `model nep` 改为 `model qnep3` 或 `model qnep2`，并加上 `lambda_q 0.1`。普通 NEP 不拟合电荷，请删去 `lambda_q`。为兼容旧配置，省略 `model` 时，存在 `lambda_q`、`charge_init` 或 `flip_charge` 会选用 QNEP3，否则选用普通 NEP。
+
+示例中的两行注释保留时，默认使用 `l_max 4 1 0` 和 `neuron 30`。本项目也接受 `l_max 4 2 0`，两种写法都启用四体描述符 q₂₂₂。导出的 GPUMD 模型文件中该开关为 2。可直接使用仓库中 [NEP 示例](examples/nep/nep.in) 或 [QNEP3 示例](examples/qnep3/nep.in)。
 
 ## 3. 训练
 
@@ -61,6 +76,8 @@ qnep-train --config nep.in --data train.xyz --output output \
 ```
 
 若有独立验证集，把 `--valid-ratio 0.1` 换为 `--valid valid.xyz`。对连续分子动力学轨迹，建议按轨迹或时间段划分验证集，避免相邻帧分散到两个集合。
+
+三种模型均支持以下运行方式。
 
 | 运行方式 | 参数 |
 | --- | --- |
@@ -76,12 +93,12 @@ qnep-train --config nep.in --data train.xyz --output output \
 
 ## 4. 查看结果和续训
 
-单卡训练完成后，在指定的输出目录查看以下文件。
+每次新训练建议使用独立输出目录。普通 NEP 与 QNEP 的单卡训练都会生成以下文件。
 
 | 文件 | 用途 |
 | --- | --- |
 | `nep_final.txt` | 最后一轮导出的势模型 |
-| `nep_best.txt` | 有验证集且验证指标改善时保存的模型 |
+| `nep_best.txt` | 有验证集时按验证损失选取，否则按训练损失选取 |
 | `checkpoint.pt` | 续训用的模型和优化器状态 |
 | `loss.out`、`history.json` | 训练历史 |
 | `metrics.json` | 最终误差、训练耗时和实际启用的加速路径 |
@@ -101,3 +118,29 @@ qnep-train --predict output/nep_final.txt --data test.xyz --output prediction
 ```
 
 程序会输出 RMSE，并在 `prediction` 目录写入预测和参考值对照文件。需要评估验证集最佳模型时，将模型文件换成 `output/nep_best.txt`。
+
+
+## 6. 交给 GPUMD
+
+将挑选的模型复制到模拟目录，命名为 `nep.txt`。普通 NEP 的 `run.in` 使用 `potential nep.txt`。对 QNEP2 / QNEP3 再加一行 `kspace ewald`。下面的检查使用模拟目录中的 `model.xyz`，以零时间步输出第一帧的力。正式模拟请根据体系另设系综、时间步和步数。
+
+```text
+potential nep.txt
+# QNEP2 或 QNEP3 请取消下一行的注释
+# kspace ewald
+velocity 1
+ensemble nve
+time_step 0
+dump_xyz 1 dump.xyz force precision double
+run 1
+```
+
+`--predict` 统一使用本项目的 PyTorch 预测程序，可读取上述三种 GPUMD 势。普通 NEP 不写电荷文件。使用 QNEP2 并设置 `energy_reference 0` 时，额外生成旧版 gpumd-wpe 的 `*_legacy.txt`，当前 GPUMD 使用普通的 `.txt`。
+
+## 7. 检查安装
+
+如已从源代码编译 GPUMD，可设置 `GPUMD_ROOT` 指向含有 `src` 和 `examples` 的源码根目录。运行以下命令测试普通 NEP 训练及其与 GPUMD 的预测一致性。缺少外部程序时会跳过对应测试。
+
+```bash
+python -m pytest -q tests/test_nep.py tests/test_gpumd_parity.py
+```

@@ -186,43 +186,57 @@ __device__ float reduce(float v) {
     return v;
 }
 
+// Every pair of 32-atom tiles is processed only once. The leading
+// index enumerates XOR diagonals. Exchange the reciprocal contribution
+// between lanes instead of reading the reflected half of the matrix.
 KERNEL electro(I ids, I nat, I offsets, F H, F q, float *values, int stride, int virial) {
+    constexpr int W = 4; // 128 threads, four warps per tile
     int b = blockIdx.y, f = ids[b], n = nat[f];
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-    if (i >= n)
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int by = int((sqrtf(8.f * blockIdx.x + 1) - 1) * 0.5f);
+    int bx = blockIdx.x - by * (by + 1) / 2;
+    int i = by * 32 + lane, j = bx * 32 + lane;
+    if (by * 32 >= n)
         return;
     const float4 *C = reinterpret_cast<const float4 *>(H);
     const float4 *V = reinterpret_cast<const float4 *>(H + stride * 4);
     const float2 *U = reinterpret_cast<const float2 *>(H + stride * 8);
-    float v[10] = {};
-#pragma unroll 3
-    for (int j = lane; j < n; j += 32) {
-        int r = offsets[f] + i * n + j;
-        float charge = q[b * A + j];
-        float4 c = C[r];
-        v[0] += c.x * charge;
-        v[1] += c.y * charge;
-        v[2] += c.z * charge;
-        v[3] += c.w * charge;
-        if (virial) {
-            float4 a = V[r];
-            float2 u = U[r];
-            v[4] += a.x * charge;
-            v[5] += a.y * charge;
-            v[6] += a.z * charge;
-            v[7] += a.w * charge;
-            v[8] += u.x * charge;
-            v[9] += u.y * charge;
+    float qi = i < n ? q[b * A + i] : 0, qj = j < n ? q[b * A + j] : 0;
+    float row[10] = {}, col[10] = {};
+    int base = offsets[f] + blockIdx.x * 1024 + threadIdx.x;
+#pragma unroll 4
+    for (int k = 0; k < 32 / W; ++k) {
+        int r = base + k * W * 32, mask = k * W + warp;
+        float4 c = C[r], a = virial ? V[r] : make_float4(0, 0, 0, 0);
+        float2 u = virial ? U[r] : make_float2(0, 0);
+        float charge = __shfl_xor_sync(0xffffffff, qj, mask);
+        float m[] = {c.x, c.y, c.z, c.w, a.x, a.y, a.z, a.w, u.x, u.y};
+#pragma unroll
+        for (int p = 0; p < 10; ++p) {
+            row[p] += charge * m[p];
+            col[p] += __shfl_xor_sync(0xffffffff, qi * m[p], mask);
         }
     }
+
+    __shared__ float panel[W][20][32];
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
-        float val = reduce(v[k]);
-        if (!lane)
-            values[(b * A + i) * 10 + k] = val;
+    for (int p = 0; p < 10; ++p) {
+        panel[warp][p][lane] = row[p];
+        panel[warp][10 + p][lane] = col[p];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int d0 = warp; d0 < 20; d0 += W) {
+        int p = d0 % 10;
+        int idx = d0 < 10 ? i : j;
+        float v = 0;
+#pragma unroll
+        for (int w = 0; w < W; w++)
+            v += panel[w][d0][lane];
+        if (idx < n && (d0 < 10 || bx != by))
+            atomicAdd(values + (b * A + idx) * 10 + p, d0 >= 11 && d0 <= 13 ? -v : v);
     }
 }
-
 KERNEL electro_back(I ids, I nat, I offsets, F H, F q, float *dq, int stride, F h, F dp, F df,
                     F dv) {
     int b = blockIdx.y, f = ids[b], n = nat[f];
@@ -232,8 +246,16 @@ KERNEL electro_back(I ids, I nat, I offsets, F H, F q, float *dq, int stride, F 
     float v = 0;
 #pragma unroll 4
     for (int j = lane; j < n; j += 32) {
-        int row = offsets[f] + i * n + j, a = b * A + j;
+        int ti = i / 32, tj = j / 32, lo = min(ti, tj), hi = max(ti, tj);
+        int row = offsets[f] + (hi * (hi + 1) / 2 + lo) * 1024 + ((i ^ j) & 31) * 32 +
+                  (ti < tj ? j : i) % 32;
+        int a = b * A + j;
         float4 c = reinterpret_cast<const float4 *>(H)[row];
+        if (ti < tj) {
+            c.y = -c.y;
+            c.z = -c.z;
+            c.w = -c.w;
+        }
         v += c.x * dp[a];
         v -= c.y * (q[a] * df[a * 3]);
         v -= c.z * (q[a] * df[a * 3 + 1]);
@@ -259,7 +281,7 @@ KERNEL electro_back(I ids, I nat, I offsets, F H, F q, float *dq, int stride, F 
 template <bool BACK>
 __device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F dir, float *s,
                            int cap) {
-    constexpr int COL = (NA * M + 127) / 128;
+    constexpr int COL = (NA * M + SUM_THREADS - 1) / SUM_THREADS;
     int b = blockIdx.y, f = ids[b], a = blockIdx.x;
     int first = rows[f * (A + 1) + a], last = rows[f * (A + 1) + a + 1], lane = threadIdx.x % 32,
         warp = threadIdx.x / 32;
@@ -271,13 +293,13 @@ __device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F
         int count = min(32, last - t);
         int p = lane < count ? order[base + t + lane] : 0;
 #pragma unroll
-        for (int n = warp; n < NA; n += 4) {
+        for (int n = warp; n < NA; n += SUM_THREADS / 32) {
             X[lane][n] = g[n * cap + p];
             if (BACK)
                 DX[lane][n] = g[(n + NA) * cap + p];
         }
 #pragma unroll
-        for (int i = warp; i < 32; i += 4) {
+        for (int i = warp; i < 32; i += SUM_THREADS / 32) {
             if (i >= count)
                 break;
             int id = __shfl_sync(0xffffffff, p, i);
@@ -293,11 +315,11 @@ __device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F
             }
         }
         __syncthreads();
-#pragma unroll 8
+#pragma unroll 6
         for (int i = 0; i < count; ++i) {
 #pragma unroll
             for (int k = 0; k < COL; ++k) {
-                int j = threadIdx.x + k * 128, n = j % NA, l = j / NA;
+                int j = threadIdx.x + k * SUM_THREADS, n = j % NA, l = j / NA;
                 if (l < M) {
                     sum[k] += X[i][n] * Y[i][l];
                     if (BACK)
@@ -309,7 +331,7 @@ __device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F
     }
 #pragma unroll
     for (int k = 0; k < COL; ++k) {
-        int j = threadIdx.x + k * 128;
+        int j = threadIdx.x + k * SUM_THREADS;
         if (j < M * NA)
             s[(b * A + a) * M * NA + j] = sum[k];
     }
@@ -370,11 +392,11 @@ KERNEL tiles_ang(I ids, I starts, I pair, F geo, I tiles, F ds, F dg, float *dc,
 }
 
 // A warp owns a single atom. Neurons (or descriptor components) are
-// distributed across the lanes. The two output heads share a hidden layer.
+// distributed across the lanes. Only qNEP has a second output head.
 #define LANES ((NH + 31) / 32)
 #define COLS ((DIM + 31) / 32)
 
-template <bool BACK>
+template <bool BACK, bool FRAME = false>
 __device__ void hidden(I ids, I map, F x, F w, F b, F heads, F scaler, float *h, float *e, float *q,
                        F dh, float *px, float *pd) {
     int a = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
@@ -392,7 +414,7 @@ __device__ void hidden(I ids, I map, F x, F w, F b, F heads, F scaler, float *h,
     }
     h += i * NH;
     b += t * NH;
-    heads += 2 * t * NH;
+    heads += NHEADS * t * NH;
     w += t * DIM * NH;
     if (!BACK) {
         float z[LANES] = {};
@@ -414,7 +436,8 @@ __device__ void hidden(I ids, I map, F x, F w, F b, F heads, F scaler, float *h,
                 float y = tanhf(z[n] - b[j]);
                 h[j] = y;
                 E += heads[j] * y;
-                Q += heads[j + NH] * y;
+                if (NHEADS == 2)
+                    Q += heads[j + NH] * y;
             }
         }
         E = reduce(E);
@@ -428,7 +451,10 @@ __device__ void hidden(I ids, I map, F x, F w, F b, F heads, F scaler, float *h,
         float *s = tmp[threadIdx.x / 32];
         for (int j = lane; j < NH; j += 32) {
             float y = h[j];
-            float r = (dh[i * NH + j] + e[i] * heads[j] + q[i] * heads[j + NH]) * (1.f - y * y);
+            float r = dh[i * NH + j] + e[FRAME ? blockIdx.y : i] * heads[j];
+            if (NHEADS == 2)
+                r += q[i] * heads[j + NH];
+            r *= 1.f - y * y;
             s[j] = r;
             pd[i * NH + j] = r;
         }
@@ -439,7 +465,7 @@ __device__ void hidden(I ids, I map, F x, F w, F b, F heads, F scaler, float *h,
             if (d >= DIM)
                 continue;
             float v = 0;
-#pragma unroll 4
+#pragma unroll 16
             for (int j = 0; j < NH; ++j)
                 v += w[j * DIM + d] * s[j];
             px[i * DIM + d] = v * scaler[d];
@@ -453,6 +479,12 @@ KERNEL ann(I ids, I map, F x, F w, F b, F heads, F scaler, float *h, float *e, f
 KERNEL ann_back(I ids, I map, F x, F w, F b, F heads, F scaler, float *h, float *e, float *q, F dh,
                 float *dx, float *pd) {
     hidden<true>(ids, map, x, w, b, heads, scaler, h, e, q, dh, dx, pd);
+}
+
+// Packed NEP has one energy derivative per frame, shared by all its atoms.
+KERNEL ann_back_frame(I ids, I map, F x, F w, F b, F heads, F scaler, float *h, float *e,
+                      float *q, F dh, float *dx, float *pd) {
+    hidden<true, true>(ids, map, x, w, b, heads, scaler, h, e, q, dh, dx, pd);
 }
 
 // fp = scaler * W ((1-h^2) * (w_E + potential_gradient * w_Q)).
@@ -475,14 +507,14 @@ __device__ void response(I ids, I map, F h, F pot, F w, F heads, F scaler, float
         return;
     }
     h += i * NH;
-    heads += t * 2 * NH;
+    heads += t * NHEADS * NH;
     w += t * DIM * NH;
-    float p = pot[i];
+    float p = NHEADS == 2 ? pot[i] : 0.f;
     if (!BACK) {
         __shared__ float tmp[4][NH];
         float *s = tmp[threadIdx.x / 32];
         for (int j = lane; j < NH; j += 32)
-            s[j] = (1.f - h[j] * h[j]) * (heads[j] + p * heads[NH + j]);
+            s[j] = (1.f - h[j] * h[j]) * (heads[j] + (NHEADS == 2 ? p * heads[NH + j] : 0.f));
         __syncwarp();
 #pragma unroll
         for (int k = 0; k < COLS; ++k) {
@@ -490,7 +522,7 @@ __device__ void response(I ids, I map, F h, F pot, F w, F heads, F scaler, float
             if (d >= DIM)
                 continue;
             float v = 0;
-#pragma unroll 4
+#pragma unroll 16
             for (int j = 0; j < NH; ++j)
                 v += s[j] * w[j * DIM + d];
             fp[i * DIM + d] = v * scaler[d];
@@ -514,9 +546,10 @@ __device__ void response(I ids, I map, F h, F pot, F w, F heads, F scaler, float
             int j = lane + 32 * n;
             if (j >= NH)
                 continue;
-            float y = h[j], v = heads[j] + p * heads[NH + j], dy = 1.f - y * y;
+            float y = h[j], v = heads[j] + (NHEADS == 2 ? p * heads[NH + j] : 0.f), dy = 1.f - y * y;
             float g = z[n] * dy;
-            grad += g * heads[NH + j];
+            if (NHEADS == 2)
+                grad += g * heads[NH + j];
             dh[i * NH + j] = -2.f * y * z[n] * v;
             pd[i * NH + j] = v * dy;
             dheads[i * NH + j] = g;
@@ -731,12 +764,14 @@ KERNEL net_reduce(I ids, I members, I offsets, F h, F pd, F de, F dq, float *db,
         if (db)
             b0 -= pd[i * NH + k];
         e += (de ? de[i] : 1.f) * v;
-        q += dq[i] * v;
+        if (NHEADS == 2)
+            q += dq[i] * v;
     }
     if (db)
         atomicAdd(db + t * NH + k, b0);
-    atomicAdd(dw + 2 * t * NH + k, e);
-    atomicAdd(dw + (2 * t + 1) * NH + k, q);
+    atomicAdd(dw + NHEADS * t * NH + k, e);
+    if (NHEADS == 2)
+        atomicAdd(dw + (2 * t + 1) * NH + k, q);
 }
 // Per-structure sufficient statistics for both the batch objective and
 // the epoch report. V uses the same six components as the streaming path.

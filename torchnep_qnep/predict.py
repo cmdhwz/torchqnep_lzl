@@ -113,7 +113,8 @@ def write_parity_files(model: QNEPModel, store, out_dir: str, split: str,
 
     np.savetxt(os.path.join(out_dir, f"energy_{split}.out"),
                np.stack([r["E_pred"], r["E_ref"]], axis=1), fmt="%.10f")
-    _write_rows(os.path.join(out_dir, f"charge_{split}.out"), r["q"])
+    if model.charge_mode:
+        _write_rows(os.path.join(out_dir, f"charge_{split}.out"), r["q"])
     if r["F_pred"] is not None:
         _write_rows(os.path.join(out_dir, f"force_{split}.out"),
                     np.concatenate([r["F_pred"], r["F_ref"]], axis=1))
@@ -134,24 +135,20 @@ def write_parity_files(model: QNEPModel, store, out_dir: str, split: str,
 
 
 def predict_qnep(model_path: str, data_file: str, output_dir: str = "prediction",
-                 dtype: str = "float32") -> dict:
+                 dtype: str = "float32", device=None) -> dict:
     """Predict with a saved qNEP ``nep.txt`` and write the parity files."""
-    from torchnep.train import preprocess_structures
-    from .data import QNEPDataStore, read_qnep_xyz
+    from .data import QNEPDataStore, read_qnep_xyz, training_structures
     from .model import load_qnep_txt
 
     model = load_qnep_txt(model_path)
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     dt = torch.float64 if dtype == "float64" else torch.float32
     model.to(dev).to(dt)
     # Reuse the config the loader reconstructed (keeps q_222 / q_1111 flags).
     cfg = dict(model.config)
-    cfg.update({"cutoff_radial": model.rc_radial,
-                "cutoff_angular": model.rc_angular,
-                "cutoff_radial_per_type": None,
-                "cutoff_angular_per_type": None})
+
     frames = read_qnep_xyz(data_file)
-    structs = preprocess_structures(frames, cfg, np.float64, mode="compact")
+    structs = training_structures(frames, cfg, "compact")
     store = QNEPDataStore(structs, dev, dt, cfg, neighbor_mode="compact")
     return write_parity_files(model, store, output_dir, "train",
                               {"lambda_e": 1.0, "lambda_f": 1.0,

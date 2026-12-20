@@ -1,7 +1,7 @@
-"""Fixed-geometry CUDA training for compact qNEP batches.
+"""Fixed-geometry CUDA training for compact NEP and qNEP batches.
 
 The cache holds only functions of the input structures and fixed constants.
-The descriptor coefficients, both ANN outputs, and the charge response are
+The descriptor coefficients, ANN outputs and optional charge response are
 differentiated afresh on each step. No state is added to model checkpoints.
 """
 
@@ -206,7 +206,7 @@ class _AngularGeometry:
     def aggregate(self, ids, g, direction, result):
         self.run(
             "sum_ang",
-            self.atoms * 128,
+            self.atoms * self.run.sum_threads,
             len(ids),
             ids,
             self.starts,
@@ -305,7 +305,7 @@ class _Electro(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, ids, cache, virial):
         q = q.contiguous()
-        h = q.new_zeros(*q.shape, 10)
+        h = q.new_empty(*q.shape, 10)
         cache.electro("electro", ids, q, h, int(virial))
         ctx.cache = cache
         ctx.save_for_backward(ids, h, q)
@@ -450,6 +450,23 @@ class _Response(torch.autograd.Function):
         return dh, dp, _net_grad(c, ids, w, dfp, v, g, None, pot, None, dout), dout, None, None
 
 
+def _geometry_ranges(store):
+    """Bound preprocessing workspace by pair counts, independent of SGD batches."""
+    # Collation, sorting and harmonics are much cheaper in contiguous blocks.
+    # Limit temporary pair buffers and padded atom/type tables for dense cells.
+    radial = np.r_[0, store._nrad.cumsum(dtype=np.int64)]
+    angular = np.r_[0, store._nang.cumsum(dtype=np.int64)]
+    limit = max(1, min(256, 16384 // int(store._nat.max())))
+    start = 0
+    while start < store.n:
+        end = min(start + limit, store.n,
+                  int(radial.searchsorted(radial[start] + 131072, side="right")) - 1,
+                  int(angular.searchsorted(angular[start] + 65536, side="right")) - 1)
+        end = max(start + 1, end)
+        yield start, end
+        start = end
+
+
 class Geometry:
     @torch.no_grad()
     def __init__(self, model, store, compilation=None):
@@ -465,8 +482,7 @@ class Geometry:
         )
         self.nat = store._nat_t.to(dev, torch.int32)
         self.zbl = torch.zeros(store.n, a, device=dev, dtype=torch.float32)
-        for start in range(0, store.n, 16):
-            end = min(start + 16, store.n)
+        for start, end in _geometry_ranges(store):
             batch = store.collate(list(range(start, end)))
             base = batch["struct_offsets"]
             self.rad.fill(batch, start, end, base)
@@ -535,7 +551,8 @@ class Geometry:
             1,
         ).int()
         self.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=dev)
-        self._build_electro(store)
+        if model.charge_mode:
+            self._build_electro(store)
         # Cache construction uses only PyTorch and can run while NVRTC is busy.
         if compilation is not None:
             compilation.result()
@@ -546,9 +563,9 @@ class Geometry:
         # C_ij = K sum_k G cos(phase_i - phase_j). B has the corresponding
         # sine and 2*k factor. W multiplies C's summand by I - akf*k*k^T.
         # Group equal shapes only during setup. At replay any cells can mix.
-        offsets = np.r_[0, (store._nat**2).cumsum()]
+        offsets = np.r_[0, _electro_sizes(store).cumsum()]
         self.offsets = torch.as_tensor(offsets, device=self.device, dtype=torch.int32)
-        self.matrix = self.zbl.new_empty(10, int(offsets[-1]))
+        self.matrix = self.zbl.new_zeros(10, int(offsets[-1]))
         pos = store._pos_all.to(self.device)
         groups = {}
         for f, key in enumerate(zip(store.kids, store.natoms)):
@@ -561,6 +578,13 @@ class Geometry:
             for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)):
                 factors.append(w * (float(i == j) - akf * k[:, i] * k[:, j]))
             factors = torch.stack(factors).repeat(1, 2)
+            # For a fixed XOR mask every lane reads its own row and the
+            # matching column in the other tile. Store the two directions
+            # together for diagonal tiles and only the lower tile otherwise.
+            v = torch.arange(n, device=self.device)
+            i, j = torch.where((v[:, None] // 32) >= (v[None, :] // 32))
+            rec = (i // 32 * (i // 32 + 1) // 2 + j // 32) * 1024 + ((i ^ j) % 32) * 32 + i % 32
+            indices = i * n + j
             chunk = max(1, 8_000_000 // max(1, n * max(n, len(k))))
             for start in range(0, len(frames), chunk):
                 sub = frames[start : start + chunk]
@@ -569,10 +593,7 @@ class Geometry:
                 c, s = phase.cos(), phase.sin()
                 cos = torch.cat((c, s), 2)
                 sin = torch.cat((s, -c), 2)
-                rows = (
-                    torch.as_tensor(offsets[sub], device=self.device)[:, None]
-                    + torch.arange(n * n, device=self.device)
-                ).flatten()
+                rows = (torch.as_tensor(offsets[sub], device=self.device)[:, None] + rec).flatten()
                 for col, weight in enumerate(factors):
                     odd = 1 <= col <= 3
                     raw = ((sin if odd else cos) * weight) @ cos.mT
@@ -581,12 +602,18 @@ class Geometry:
                     # for the float4/float2 reads in the electrostatic kernels.
                     start_col = (col // 4) * 4
                     block = self.matrix[start_col : start_col + 4]
-                    block.view(-1, len(block))[:, col % 4].index_copy_(0, rows, mat.flatten())
+                    block.view(-1, len(block))[:, col % 4].index_copy_(
+                        0, rows, mat.flatten(1).index_select(1, indices).flatten()
+                    )
 
     def electro(self, name, ids, src, dst, *args):
+        tiles = (self.atoms + 31) // 32
+        if name == "electro":
+            # The forward pass accumulates contributions from multiple tiles.
+            dst.zero_()
         self.run(
             name,
-            self.atoms * 32,
+            128 * (tiles * (tiles + 1) // 2) if name == "electro" else self.atoms * 32,
             len(ids),
             ids,
             self.nat,
@@ -615,7 +642,6 @@ class Geometry:
         ids = ids.to(device=self.device, dtype=torch.int32).contiguous()
         valid = self.mask.index_select(0, ids)
         na = self.targets["natoms"].index_select(0, ids)
-        charge = self.targets["charge"].index_select(0, ids)
         cr = weight(m.c_param_2).transpose(1, 2).contiguous()
         r = _Radial.apply(cr, ids, self.rad)
         s, ga = _Moments.apply(weight(m.c_param_3), ids, self.ang)
@@ -627,23 +653,32 @@ class Geometry:
         ei = ei - weight(m.b1)
         qi = qi * valid
         total_q = qi.sum(1)
-        q = (qi + ((charge - total_q) / na)[:, None]) * valid
-        potential, fe, ve = _Electro.apply(q, ids, self, virial)
-        if m.ewald.self_energy:
-            potential = potential - (K_C_SP * m.ewald.alpha / np.sqrt(np.pi)) * q
-        ee = (q * potential).sum(1)
-        d = 2 * potential
-        if project:
-            d = d - (d.sum(1) / na)[:, None]
+        if m.charge_mode:
+            charge = self.targets["charge"].index_select(0, ids)
+            q = (qi + ((charge - total_q) / na)[:, None]) * valid
+            potential, fe, ve = _Electro.apply(q, ids, self, virial)
+            if m.ewald.self_energy:
+                potential = potential - (K_C_SP * m.ewald.alpha / np.sqrt(np.pi)) * q
+            ee = (q * potential).sum(1)
+            d = 2 * potential
+            if project:
+                d = d - (d.sum(1) / na)[:, None]
+        else:
+            d = torch.zeros_like(qi)
+            ee = torch.zeros_like(total_q)
         fp = _Response.apply(hidden, d, w0, heads, ids, self)
         rad, ang = fp.split((m.dim_radial, m.dim - m.dim_radial), 1)
         w = _Weights.apply(s, ang, self)
         fr, vr = _RadialForces.apply(cr, rad, ids, self.rad, virial)
         fa, va = _Forces.apply(w, ga, ids, self.ang, virial)
-        force = (fr + fa).view(len(ids), self.atoms, 3) + fe
+        force = (fr + fa).view(len(ids), self.atoms, 3)
+        if m.charge_mode:
+            force = force + fe
         vs = None
         if virial:
-            vs = vr + va.view(len(ids), self.atoms, 9).sum(1) + ve.index_select(1, self.full)
+            vs = vr + va.view(len(ids), self.atoms, 9).sum(1)
+            if m.charge_mode:
+                vs = vs + ve.index_select(1, self.full)
         ref = m.energy_reference[self.types.index_select(0, ids)]
         et = ((ei + self.zbl.index_select(0, ids) + ref) * valid).sum(1) + ee
         return dict(
@@ -685,12 +720,18 @@ class _Weights(torch.autograd.Function):
         return ds, dp, None
 
 
+def _electro_sizes(store):
+    """Use one 32 x 32 tile per unordered block pair, including the diagonal."""
+    tiles = (np.asarray(store._nat, dtype=np.int64) + 31) // 32
+    return tiles * (tiles + 1) // 2 * 1024
+
+
 def cache_bytes(model, store, batch_size):
     """Estimate resident geometry and reserve scratch for graph capture."""
     pr, pa = int(store._nrad.sum()), int(store._nang.sum())
     nr, na = model.n_max_radial + 1, model.n_max_angular + 1
     kr, ka = model.basis_size_radial + 1, model.basis_size_angular + 1
-    matrix = 10 * int(store._nat @ store._nat)
+    matrix = 10 * int(_electro_sizes(store).sum()) if model.charge_mode else 0
     fields = [
         pr * (6 + 2 * kr),
         store.n * int(store._nat.max()) * model.num_types * (kr + 1),
@@ -898,15 +939,20 @@ class StepGraph:
                 self._adam(self.bad.new_ones(()))
             # Warm-up runs on this stream. Capture directly to avoid a
             # process-wide garbage collection at every stage change.
+            update = self._packed_update() if self.accumulate else None
             stream.synchronize()
             torch.cuda.empty_cache()
             self.graph.capture_begin()
             try:
                 if self.accumulate:
                     self.stats, skip = self.packed(
-                        self.ids, self.active, clip=(self.max_norm, self.bad, self.stats)
+                        self.ids,
+                        self.active,
+                        clip=(self.max_norm, self.bad, self.stats),
+                        update=update,
                     )
-                    self._adam(skip)
+                    if skip is not None:
+                        self._adam(skip)
                 else:
                     self.stats, self.finite = self._step()
                     if self.optimizer is not None:
@@ -916,6 +962,28 @@ class StepGraph:
             finally:
                 self.graph.capture_end()
         torch.cuda.current_stream(cache.device).wait_stream(stream)
+
+    def _packed_update(self):
+        # The pointer table must fit within CUDA's 4 KiB kernel argument
+        # limit on older drivers. Preserve the native optimizer for other
+        # parameter layouts, dtypes, devices and AdamW variants.
+        model = self.cache.model
+        opt = self.optimizer
+        group = opt.param_groups[0]
+        if model.num_types > 32 or group["amsgrad"] or group["maximize"]:
+            return None
+        weights = sum(self.packed.weights, ()) + (model.c_param_2, model.c_param_3)
+        if len(group["params"]) != len(weights) or set(group["params"]) != set(weights):
+            return None
+        state = weights + tuple(
+            opt.state[p][k] for k in ("exp_avg", "exp_avg_sq", "step") for p in weights
+        )
+        if any(
+            t.device != self.lr.device or t.dtype != torch.float32 or not t.is_contiguous()
+            for t in state
+        ):
+            return None
+        return (state, self.lr, *map(float, (group["weight_decay"], *group["betas"], group["eps"])))
 
     def _adam(self, skip):
         # The fused optimizer supports a device learning rate and overflow
@@ -969,16 +1037,32 @@ class StepGraph:
         # Transfer the full permutation once. Unused rows of the final
         # batch duplicate a valid frame but have zero weight and count.
         size = len(self.ids)
-        plan = np.empty((len(chunks), size), dtype=np.int32)
-        for row, chunk in zip(plan, chunks):
-            row[: len(chunk)] = chunk
-            row[len(chunk) :] = chunk[0]
+        if isinstance(chunks, np.ndarray) and chunks.ndim == 1:
+            # Training passes a flat permutation. Only its tail needs padding.
+            order = chunks
+            plan = np.empty(((len(order) + size - 1) // size, size), dtype=np.int32)
+            plan.ravel()[:len(order)] = order
+            tail = len(order) % size
+            partial = {}
+            if tail:
+                plan[-1, tail:] = plan[-1, 0]
+                partial[len(plan) - 1] = tail
+        else:
+            # Callers providing pre-grouped frames can have several short rows.
+            plan = np.empty((len(chunks), size), dtype=np.int32)
+            partial = {}
+            for i, (row, chunk) in enumerate(zip(plan, chunks)):
+                row[:len(chunk)] = chunk
+                if len(chunk) < size:
+                    row[len(chunk):] = chunk[0]
+                    partial[i] = len(chunk)
         batches = torch.from_numpy(plan).to(self.ids.device, non_blocking=True)
         self.active.fill_(1)
-        for i, chunk in enumerate(chunks):
-            self.ids.copy_(batches[i])
-            if len(chunk) < size:
-                self.active[len(chunk) :].zero_()
+        for i, row in enumerate(batches.unbind()):
+            self.ids.copy_(row)
+            used = partial.get(i, size)
+            if used < size:
+                self.active[used:].zero_()
             self.graph.replay()
             if self.optimizer is None:
                 if self.finite:
@@ -987,7 +1071,7 @@ class StepGraph:
                     bad += 1
             if not self.accumulate:
                 sums.add_(self.stats)
-            if len(chunk) < size:
+            if used < size:
                 self.active.fill_(1)
         # Formatting models holds the GIL. Start it only after the GPU
         # has the full epoch queued, before waiting for the result.
@@ -1049,12 +1133,11 @@ def objective(
     cache, ids, active, lambdas, type_weight, training=True, outputs=None, parameters=None
 ):
     # Match the trainer's loss and its separate reporting convention, including
-    # the second division by six for the training virial term. The existing
-    # validation path uses the charge-fixed derivative before mean subtraction.
+    # the second division by six for the training virial term.
     if active.shape != ids.shape or ids.ndim != 1 or active.dtype != torch.float32:
         raise ValueError("expected one FP32 mask entry per frame")
     ids = ids.to(device=cache.device, dtype=torch.int32).contiguous()
-    out = cache.forward(ids, virial=cache.has_virial, project=training, parameters=parameters)
+    out = cache.forward(ids, virial=cache.has_virial, parameters=parameters)
     if outputs is not None:
         outputs.append((out["Etot"], out["q"], out["forces"], out["v_sys"]))
     stats = _Errors.apply(
@@ -1080,10 +1163,46 @@ def objective(
 
 
 @torch.no_grad()
+def _predict_full_groups(cache, groups, lambdas, tw, outputs):
+    """Capture a fixed-shape prediction once, keeping the final partial group eager."""
+    with torch.cuda.device(cache.device):
+        stream = torch.cuda.Stream(device=cache.device)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            ids = groups[0].clone()
+            active = torch.ones_like(ids, dtype=torch.float32)
+            objective(cache, ids, active, lambdas, tw, training=False)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            captured = []
+            graph.capture_begin()
+            try:
+                _, stats = objective(cache, ids, active, lambdas, tw, training=False,
+                                     outputs=captured)
+            finally:
+                graph.capture_end()
+        torch.cuda.current_stream().wait_stream(stream)
+        # Replays overwrite the same buffers. Snapshot the results before
+        # submitting another group, in exactly the original frame order.
+        totals = []
+        for group in groups:
+            ids.copy_(group)
+            graph.replay()
+            totals.append(stats.clone())
+            outputs.append(tuple(x.clone() if x is not None else None for x in captured[0]))
+    return totals
+
+
+@torch.no_grad()
 def evaluate(cache, batch_size, lambdas, type_weight, outputs=None):
     ids = torch.arange(len(cache.nat), dtype=torch.int32, device=cache.device)
+    groups = ids.split(batch_size)
+    full = len(ids) // batch_size
     totals = []
-    for group in ids.split(batch_size):
+    if outputs is not None and full >= 32:
+        totals = _predict_full_groups(cache, groups[:full], lambdas, type_weight, outputs)
+        groups = groups[full:]
+    for group in groups:
         active = torch.ones_like(group, dtype=torch.float32)
         _, stats = objective(
             cache, group, active, lambdas, type_weight, training=False, outputs=outputs

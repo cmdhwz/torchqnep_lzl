@@ -1,0 +1,12 @@
+type 2 Si O
+model nep
+cutoff 5 4
+#l_max 4 2 0
+#neuron 30
+lambda_e 1.0
+lambda_f 1.0
+lambda_v 0.1
+lr 0.001
+stage2 0
+batch 4
+epoch 600

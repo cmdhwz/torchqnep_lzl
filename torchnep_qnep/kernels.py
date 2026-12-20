@@ -45,6 +45,14 @@ def _unload(device, module):
         driver.cuModuleUnload(module)
 
 
+def _sum_threads(model):
+    # A block owns one atom. Use one warp per radial channel for
+    # medium-width angular expansions instead of looping over columns.
+    channels = model.n_max_angular + 1
+    width = model.num_lm * channels
+    return channels * 32 if 5 <= channels <= 8 and 128 < width <= channels * 32 else 128
+
+
 def compile_model(arch, model, atoms):
     defines = dict(
         A=atoms,
@@ -56,6 +64,8 @@ def compile_model(arch, model, atoms):
         DIM=model.dim,
         NH=model.num_neurons,
         NT=model.num_types,
+        NHEADS=2 if model.charge_mode else 1,
+        SUM_THREADS=_sum_threads(model),
     )
     return _compile(
         arch, tuple(defines.items()), _polynomials(model) + _harmonic_derivatives(model)
@@ -65,6 +75,11 @@ def compile_model(arch, model, atoms):
 class Kernels:
     def __init__(self, device, model, atoms):
         self.device = device
+        self.sum_threads = _sum_threads(model)
+        # Limit the resident register and shared memory footprint of
+        # the two angular force kernels. Both process whole warps.
+        self.blocks = {"sum_ang": self.sum_threads, "moment_ang": 160,
+                       "force_ang": 96, "adjoint_ang": 64, "response_back": 96}
         with torch.cuda.device(device):
             arch = "%d%d" % torch.cuda.get_device_capability(device)
             self.module = _check(driver.cuModuleLoadData(compile_model(arch, model, atoms)))
@@ -72,7 +87,7 @@ class Kernels:
             self.functions = {}
 
     def __call__(self, name, size, frames, *args):
-        block = 128
+        block = self.blocks.get(name, 128)
         with torch.cuda.device(self.device):
             if name not in self.functions:
                 self.functions[name] = _check(

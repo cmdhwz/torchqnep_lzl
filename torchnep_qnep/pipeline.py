@@ -17,6 +17,7 @@ from .model import K_C_SP
 class PackedStep:
     def __init__(self, cache, lambdas, type_weight):
         self.cache = cache
+        self.side = torch.cuda.Stream(device=cache.device)
         m = cache.model
         if type_weight is not None and (
             type_weight.dtype != torch.float32 or type_weight.numel() < m.num_types
@@ -25,12 +26,12 @@ class PackedStep:
         self.tw = type_weight.contiguous() if type_weight is not None else None
         self.coeff = cache.zbl.new_tensor(
             [lambdas["lambda_" + k] for k in "efvq"]
-            + [K_C_SP * m.ewald.alpha / math.sqrt(math.pi) if m.ewald.self_energy else 0.0]
+            + [K_C_SP * m.ewald.alpha / math.sqrt(math.pi) if m.charge_mode and m.ewald.self_energy else 0.0]
         )
         self.weights = tuple(zip(*((net.w0, net.b0, net.w1) for net in m.fitting_nets)))
 
     @torch.no_grad()
-    def __call__(self, ids, active, train=True, clip=None):
+    def __call__(self, ids, active, train=True, clip=None, update=None):
         c = self.cache
         m, r, g = c.model, c.rad, c.ang
         n = len(ids)
@@ -41,20 +42,22 @@ class PackedStep:
         targets = c.targets
         ann = (ids, c.locations)
         count = c.atoms * 32
+        main = torch.cuda.current_stream(c.device)
         # Both sets of descriptors and both sets of directional
         # derivatives are laid out in the order expected by the ANN.
         x = arrays(rows, dim)
         cr = arrays(r.nt, r.nr, r.nt, r.kr)
         nh = m.num_neurons
+        nheads = 2 if m.charge_mode else 1
         w, wt, b, heads = (
             arrays(r.nt, dim, nh),
             arrays(r.nt, nh, dim),
             arrays(r.nt, nh),
-            arrays(r.nt, 2, nh),
+            arrays(r.nt, nheads, nh),
         )
         run(
             "pack_weights",
-            max(dim * nh, 2 * nh, r.nr * r.nt * r.kr),
+            max(dim * nh, nheads * nh, r.nr * r.nt * r.kr),
             r.nt,
             sum(self.weights, ()),
             m.c_param_2,
@@ -79,44 +82,36 @@ class PackedStep:
         hidden = arrays(rows, m.num_neurons)
         e, raw = arrays(rows), arrays(rows)
         run("ann", count, n, *ann, x, w, b, heads, scale, hidden, e, raw)
-        # Projection before electrostatics and its matching reverse pass.
-        frame = arrays(n, 3)
-        q = arrays(rows)
-        run(
-            "charge_shift",
-            128,
-            n,
-            ids,
-            c.nat,
-            c.type_ids,
-            e,
-            raw,
-            m.energy_reference,
-            c.zbl,
-            m.b1,
-            targets["charge"],
-            q,
-            frame,
-        )
-        h = arrays(rows, 10)
         virial = c.has_virial
-        c.electro("electro", ids, q, h, int(virial))
-        d = arrays(rows)
-        run("charge_response", 128, n, ids, c.nat, h, q, self.coeff, d, frame, int(train))
+        frame = q = h = d = None
+        if m.charge_mode:
+            # Only qNEP needs a reduction before computing forces. Ordinary
+            # NEP sums the atomic energies in the loss kernel instead.
+            frame, q = arrays(n, 3), arrays(rows)
+            run("charge_shift", 128, n, ids, c.nat, c.type_ids, e, raw,
+                m.energy_reference, c.zbl, m.b1, targets["charge"], q, frame)
+            h, d = arrays(rows, 10), arrays(rows)
+            c.electro("electro", ids, q, h, int(virial))
+            run("charge_response", 128, n, ids, c.nat, h, q, self.coeff, d, frame)
         fp = arrays(rows, dim)
         run("response_fwd", count, n, *ann, hidden, d, wt, heads, scale, fp)
         wa = torch.empty_like(s)
-        angular(1, p=fp, ds=wa)
         wc = arrays(rows, r.nt * r.kr)
-        run("radial_weights", c.atoms * r.nt * r.kr, n, *ann, cr, fp, wc, dim)
         scratch = c.zbl.new_zeros(3 * rows + (9 * n + 9 * rows if virial else 0))
         f = scratch[: 3 * rows]
         vr = va = None
         if virial:
             vr = scratch[3 * rows : 3 * rows + 9 * n]
             va = scratch[3 * rows + 9 * n :]
-        r.pair_op(ids, wc, f, vr, None)
+        # Both force kernels use atomic additions. Wait before reading
+        # the shared forces in frame_loss.
+        self.side.wait_stream(main)
+        with torch.cuda.stream(self.side):
+            run("radial_weights", c.atoms * r.nt * r.kr, n, *ann, cr, fp, wc, dim)
+            r.pair_op(ids, wc, f, vr, None)
+        angular(1, p=fp, ds=wa)
         g.launch("force", ids, ga, wa, f, va, compact=True)
+        main.wait_stream(self.side)
         stats = arrays(n, 11)
         de = arrays(n) if train else None
         dq = arrays(n) if train else None
@@ -136,6 +131,10 @@ class PackedStep:
             targets["forces"],
             targets["virial"],
             targets["charge"],
+            e,
+            m.energy_reference,
+            c.zbl,
+            m.b1,
             frame,
             q,
             h,
@@ -157,21 +156,25 @@ class PackedStep:
         # contracts it and dV with the pair derivatives to obtain dL/dfp.
         db = arrays(rows, r.nt * r.kr)
         direction = arrays(n, r.capacity)
-        r.pair_op(ids, None, f, dv, direction)
-        run(
-            "radial_direction",
-            c.atoms * r.nt * 16,
-            n,
-            ids,
-            r.starts,
-            r.rows,
-            r.deriv,
-            direction,
-            db,
-            r.capacity,
-        )
+        # The two streams write disjoint descriptor columns of dfp.
+        # All temporary buffers stay live until the join below.
         dfp = arrays(rows, dim)
-        run("radial", c.atoms * 16, n, *ann, cr, db, dfp, 1, dim)
+        self.side.wait_stream(main)
+        with torch.cuda.stream(self.side):
+            r.pair_op(ids, None, f, dv, direction)
+            run(
+                "radial_direction",
+                c.atoms * r.nt * 16,
+                n,
+                ids,
+                r.starts,
+                r.rows,
+                r.deriv,
+                direction,
+                db,
+                r.capacity,
+            )
+            run("radial", c.atoms * 16, n, *ann, cr, db, dfp, 1, dim)
         dg = torch.empty_like(ga)
         dw = torch.empty_like(wa)
         aux = arrays(n, g.capacity, g.lm + 1)
@@ -179,6 +182,7 @@ class PackedStep:
         g.aggregate(ids, ga, aux, dw)
         ds = torch.empty_like(s)
         angular(2, fp, dw, dfp, ds)
+        main.wait_stream(self.side)
         dh, dh_head, dh_response = (torch.empty_like(hidden) for _ in range(3))
         dp = arrays(rows)
         run(
@@ -197,14 +201,18 @@ class PackedStep:
             dh_head,
             dh_response
         )
-        ge = arrays(rows)
-        gq = arrays(rows)
-        run("potential_grad", 128, n, ids, c.nat, de, q, dp, ge)
-        c.electro("electro_back", ids, q, gq, h, dp, f, dv6)
-        run("raw_grad", 128, n, ids, c.nat, de, dq, dp, q, h, self.coeff, gq)
+        if m.charge_mode:
+            ge, gq = arrays(rows), arrays(rows)
+            run("potential_grad", 128, n, ids, c.nat, de, q, dp, ge)
+            c.electro("electro_back", ids, q, gq, h, dp, f, dv6)
+            run("raw_grad", 128, n, ids, c.nat, de, dq, dp, q, h, self.coeff, gq)
+        else:
+            # All atoms share the frame's energy derivative.
+            ge, gq = de, None
         dx = arrays(rows, dim)
         dz = torch.empty_like(hidden)
-        run("ann_back", count, n, *ann, x, wt, b, heads, scale, hidden, ge, gq, dh, dx, dz)
+        backward = "ann_back" if m.charge_mode else "ann_back_frame"
+        run(backward, count, n, *ann, x, wt, b, heads, scale, hidden, ge, gq, dh, dx, dz)
 
         # Each trainable matrix receives a contribution from both the
         # forward descriptors and the analytical energy derivatives.
@@ -256,6 +264,32 @@ class PackedStep:
         if clip is not None:
             limit, bad, totals = clip
             count = grads.numel()
+            if update is not None:
+                state, lr, wd, b1, b2, eps = update
+                nparts = (count + 511) // 512
+                parts = arrays(nparts + len(state) // 4)
+                run("adam_parts", nparts * 128, 1, grads, m.b1.grad, parts, count, state)
+                run(
+                    "adam_step",
+                    max(count, 11),
+                    1,
+                    grads,
+                    m.b1.grad,
+                    parts,
+                    count,
+                    float(limit),
+                    bad,
+                    stats,
+                    n,
+                    totals,
+                    state,
+                    lr,
+                    wd,
+                    b1,
+                    b2,
+                    eps,
+                )
+                return totals, None
             parts = arrays((count + 511) // 512)
             skip = arrays(())
             run("norm_parts", parts.numel() * 128, 1, grads, m.b1.grad, parts, count)

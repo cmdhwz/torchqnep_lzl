@@ -1,25 +1,9 @@
-"""Fast qNEP3 training loop (AdamW + analytical forces, two-stage schedule).
+"""NEP4, qNEP2 and qNEP3 training with analytical forces and AdamW.
 
-Replaces GPUMD's separable natural-evolution strategy for the ``model qnep3``
-potential: the same architecture and the same loss terms, optimised with
-gradients instead of a population, which is what makes it fast.
-
-Loss (GPUMD's ``lambda_*`` weights, RMSE-averaged)::
-
-    L = lambda_e * RMSE_E + lambda_f * RMSE_F + lambda_v * RMSE_V
-      + lambda_q * RMSE_Q + weight_decay * ||theta||^2
-
-with
-    RMSE_E  per-atom energy over frames,
-    RMSE_F  per-component force over atoms (with per-element ``type_weight``),
-    RMSE_V  per-atom virial over frames (6 unique components),
-    RMSE_Q  per-atom total-charge residual, |sum_i q_i - charge_ref| / N.
-
-Two-stage schedule ("两步法"): stage 1 optimises forces with a larger LR and
-small batches; stage 2 lowers the LR, enlarges the batch and re-balances the
-weights toward energy.  Both are driven by the same ``nep.in``.  A wall-clock
-budget (``time_budget``) keeps the whole run inside the requested hour by
-scaling the epoch count to the measured step time.
+Training uses weighted squared errors. The progress log reports weighted
+RMSEs for energy per atom, force components and virial per atom. Only qNEP
+fits the additional total charge residual. All modes share the scheduler,
+checkpoint format and optional second stage.
 """
 
 from __future__ import annotations
@@ -164,10 +148,12 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
             "q_mag": q_mag / max(n_atoms, 1)}
 
 
-def _fmt_metrics(m: Dict[str, float]) -> str:
-    return (f"loss {m['loss']:.5f}  E {m['rmse_e']:.5f} eV/atom  "
-            f"F {m['rmse_f']:.5f} eV/A  V {m['rmse_v']:.5f} eV/atom  "
-            f"Q {m['rmse_q']:.2e}  <|q|> {m['q_mag']:.3f}")
+def _fmt_metrics(m: Dict[str, float], charged: bool = True) -> str:
+    line = (f"loss {m['loss']:.5f}  E {m['rmse_e']:.5f} eV/atom  "
+            f"F {m['rmse_f']:.5f} eV/A  V {m['rmse_v']:.5f} eV/atom")
+    if charged:
+        line += f"  Q {m['rmse_q']:.2e}  <|q|> {m['q_mag']:.3f}"
+    return line
 
 
 # ---------------------------------------------------------------------------
@@ -191,11 +177,11 @@ def train_qnep(config_file: str = "nep.in",
                export_legacy: Optional[bool] = None,
                accelerator: str = "auto",
                **overrides) -> dict:
-    """Train a qNEP2 or qNEP3 potential with TorchNEP.
+    """Train NEP4, qNEP2 or qNEP3 with TorchNEP.
 
     Parameters
     ----------
-    config_file : ``nep.in`` with TorchNEP's keywords plus ``model qnep3``.
+    config_file : ``nep.in`` with TorchNEP keywords and a model selection.
         GPUMD spellings (``batch``/``generation``/``type_weight``) and the
         two-stage block (``stage2 1``, ``start_stage2``, ``stage2_*``) are
         accepted.
@@ -203,19 +189,19 @@ def train_qnep(config_file: str = "nep.in",
         per-atom forces.  Charges are NOT needed — qNEP learns latent charges.
     output_dir : receives ``nep_best.txt`` / ``nep_final.txt`` /
         ``loss.out`` / ``prediction`` files / ``checkpoint.pt``.
-    restart : resume from ``<output_dir>/checkpoint.pt``.
-    finetune_from : initialise weights from a qNEP ``nep.txt``.
+    restart : Resume from ``<output_dir>/checkpoint.pt``.
+    finetune_from : initialise weights from a matching GPUMD ``nep.txt``.
     time_budget : wall-clock seconds (e.g. 3600).  After the first epoch the
         epoch count is clamped so the run finishes inside the budget.
     export_legacy : also write ``nep4_charge2`` copies (``*_legacy.txt``) for
-        ``gpumd-wpe``.  Defaults to True for ``model qnep2`` runs, which is
+        ``gpumd-wpe``.  Defaults to True for zero-reference ``model qnep2`` runs, which is
         the only charge model WPE can read; ``qnep3`` (the extra self-energy
         term changes every energy) is never exported this way.
 
     accelerator : "auto" selects cached training on one NVIDIA GPU with
         compact neighbors, FP32 and the optional CUDA bindings (fast extra).
         "eager" always streams batches. "cuda" requires the cached path.
-        Geometry memory includes 40 * sum(natoms**2) bytes for electrostatics
+        For qNEP, memory includes 40 * sum(natoms**2) bytes for electrostatics
         plus pair tables and batch workspace. The cache is rebuilt from the
         input at startup. Atomic sums may cause FP32 roundoff differences.
 
@@ -244,7 +230,7 @@ def train_qnep(config_file: str = "nep.in",
         except OSError:
             pass
 
-    _log("qNEP trainer (TorchNEP backend)")
+    _log("NEP / qNEP trainer (TorchNEP backend)")
     _log("=" * 78)
     _log(f"config : {config_file}")
     _log(f"model  : {describe(cfg)}")
@@ -262,7 +248,8 @@ def train_qnep(config_file: str = "nep.in",
     # gpumd-wpe reads only the legacy qnep2 layout, so a qnep2 run is almost
     # always destined for it; qnep3 has no exact legacy form (self-energy).
     if export_legacy is None:
-        export_legacy = cfg.get("charge_mode") == 2
+        export_legacy = (cfg.get("charge_mode") == 2 and
+                         cfg.get("energy_reference_mode") == "zero")
     if export_legacy and cfg.get("charge_mode") != 2:
         raise ValueError(
             "export_legacy needs model qnep2: the legacy layout has no "
@@ -305,8 +292,7 @@ def train_qnep(config_file: str = "nep.in",
         _log("energy_reference: forced to 0 (WPE/legacy-compatible); the "
              "global b1 absorbs the offset")
     elif er_mode == "auto":
-        ref = compute_energy_reference(train_frames + (val_frames or []),
-                                       cfg["type_names"])
+        ref = compute_energy_reference(train_frames, cfg["type_names"])
         _log("energy_reference (eV/atom): " + "  ".join(
             f"{t}={v:+.4f}" for t, v in zip(cfg["type_names"], ref)))
     else:
@@ -341,8 +327,9 @@ def train_qnep(config_file: str = "nep.in",
     store = QNEPDataStore(structs, dev, dt, cfg, neighbor_mode=neighbor_mode)
     store_val = (QNEPDataStore(structs_val, dev, dt, cfg,
                                neighbor_mode=neighbor_mode) if structs_val else None)
-    _log(f"           {store.max_nk} k-vectors/cell, "
-         f"{len(store.ktab_cache.tables)} distinct cells")
+    if cfg["charge_mode"]:
+        _log(f"           {store.max_nk} k-vectors/cell, "
+             f"{len(store.ktab_cache.tables)} distinct cells")
 
     # ---- model -----------------------------------------------------------
     ckpt_path = os.path.join(output_dir, "checkpoint.pt")
@@ -361,8 +348,10 @@ def train_qnep(config_file: str = "nep.in",
         _log(f"resume : {ckpt_path} (epoch {start_epoch})")
     elif finetune_from:
         from .model import load_qnep_txt
-        model.load_state_dict(load_qnep_txt(finetune_from).state_dict(),
-                              strict=False)
+        initial = load_qnep_txt(finetune_from)
+        if initial.charge_mode != model.charge_mode or initial.type_names != model.type_names:
+            raise ValueError("finetune model and element order must match nep.in")
+        model.load_state_dict(initial.state_dict(), strict=False)
         _log(f"finetune from {finetune_from}")
 
     # GPUMD-consistent initialisation (Fan's recommendation).  This does two
@@ -438,7 +427,7 @@ def train_qnep(config_file: str = "nep.in",
         optim.load_state_dict(ck["optimizer"])
 
     epochs = int(cfg["num_epochs"])
-    if "_generation" in cfg and "epoch" not in cfg["_explicit"]:
+    if "_generation" in cfg and "num_epochs" not in cfg["_explicit"]:
         # GPUMD-style "generation N": one SNES generation is one parameter
         # update, which is exactly one optimiser step here.  Translate the
         # requested number of *steps* into epochs.
@@ -590,17 +579,15 @@ def train_qnep(config_file: str = "nep.in",
         t_epoch = time.time()
         rng = np.random.default_rng(run_seed + epoch)
         order = rng.permutation(n_train)
-        chunks = [order[i:i + batch_size]
-                  for i in range(0, len(order), batch_size)]
-
-        n_steps = len(chunks)
+        n_steps = (n_train + batch_size - 1) // batch_size
         nat_batch = int(store._nat.sum())
         if graph is not None:
             t_step0 = time.perf_counter()
-            acc, bad_steps = graph.epoch(chunks, optim, flush_snapshots)
+            acc, bad_steps = graph.epoch(order, optim, flush_snapshots)
             t_steps = time.perf_counter() - t_step0
         else:
             flush_snapshots()
+            chunks = [order[i:i + batch_size] for i in range(0, n_train, batch_size)]
             acc, bad_steps, t_steps = _streaming_epoch(
                 model, store, chunks, optim, backend, lambdas, tw_t, max_gn)
 
@@ -621,7 +608,7 @@ def train_qnep(config_file: str = "nep.in",
         q_mag = sums["qmag"] / max(nat_batch, 1)
 
         do_val = (store_val is not None
-                  and (epoch + 1) % valid_interval == 0)
+                  and ((epoch + 1) % valid_interval == 0 or epoch + 1 == epochs))
         val = None
         if do_val:
             if validate is not None:
@@ -655,23 +642,23 @@ def train_qnep(config_file: str = "nep.in",
                     f"{((shown.get('rmse_q') or 0.0) * len(store_val.natoms) if store_val is not None else 0.0):10.6f} "
                     f"{0.0:10.6f}\n")
 
-        if val is not None:
+        if val is not None or store_val is None:
             if monitor < best:
                 best, best_epoch, bad = monitor, epoch + 1, 0
                 save_snapshot("nep_best.txt")
             else:
                 # patience is expressed in epochs, so one non-improving
                 # *validated* epoch counts as ``valid_interval`` epochs
-                bad += valid_interval
+                bad += valid_interval if store_val is not None else 1
 
         if (epoch + 1) % interval == 0:
             cur = {"loss": train_loss, "rmse_e": rmse_e, "rmse_f": rmse_f,
                    "rmse_v": rmse_v, "rmse_q": rmse_q, "q_mag": q_mag}
             ms_step = (t_steps / max(n_steps, 1)) * 1e3
-            _log(f"epoch {epoch + 1:6d} | s{stage} | {_fmt_metrics(cur)} | "
+            _log(f"epoch {epoch + 1:6d} | s{stage} | {_fmt_metrics(cur, model.charge_mode)} | "
                  f"{_timed(t_epoch)} | {ms_step:.3f} ms/step")
             if val is not None:
-                _log(f"{'':18s}| val | {_fmt_metrics(val)}")
+                _log(f"{'':18s}| val | {_fmt_metrics(val, model.charge_mode)}")
         history.append(dict(epoch=epoch + 1, stage=stage, loss=train_loss,
                             step_ms=t_steps*1000/max(n_steps, 1),
                             epoch_seconds=time.time()-t_epoch,
@@ -747,7 +734,7 @@ def train_qnep(config_file: str = "nep.in",
     final = finish("train", store, cache)
     final_val = finish("test", store_val, val_cache) if store_val is not None else None
 
-    metrics = dict(final, best_monitor=best, best_epoch=best_epoch,
+    metrics = dict(final, model=model.model_name, best_monitor=best, best_epoch=best_epoch,
                    accelerator=accelerator_used, training_seconds=training_seconds,
                    epochs_run=epochs, stage2=stage2, n_frames=n_frames,
                    n_atoms=n_atoms, run_seed=run_seed,
@@ -762,9 +749,9 @@ def train_qnep(config_file: str = "nep.in",
 
     _log("=" * 78)
     _log(f"done in {_timed(t_start)} | best {best:.6f} @ epoch {best_epoch}")
-    _log(f"train: {_fmt_metrics(final)}")
+    _log(f"train: {_fmt_metrics(final, model.charge_mode)}")
     if final_val is not None:
-        _log(f"valid: {_fmt_metrics(final_val)}")
+        _log(f"valid: {_fmt_metrics(final_val, model.charge_mode)}")
     _log(f"model: {os.path.join(output_dir, 'nep_best.txt')}")
     return metrics
 

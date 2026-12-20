@@ -45,9 +45,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from torchnep.train import (compute_max_neighbors, iter_collated,
-                            preprocess_structures)
-from .data import QNEPDataStore, compute_energy_reference, read_qnep_xyz
+from torchnep.train import compute_max_neighbors, iter_collated
+from .data import QNEPDataStore, compute_energy_reference, read_qnep_xyz, training_structures
 from .model import QNEPModel
 from .parse import describe, parse_qnep_in
 
@@ -148,7 +147,7 @@ def train_qnep_ddp(config_file: str = "nep.in",
 
     Only rank 0 writes to ``output_dir``.  Returns the metrics dict on rank 0
     and ``None`` elsewhere.  ``export_legacy`` mirrors
-    :func:`torchnep_qnep.train.train_qnep`: ``None`` means "on for qnep2".
+    :func:`torchnep_qnep.train.train_qnep`: ``None`` means "on for zero-reference qnep2".
     """
     rank = int(os.environ.get("RANK", 0))
     world = int(os.environ.get("WORLD_SIZE", 1))
@@ -177,7 +176,10 @@ def train_qnep_ddp(config_file: str = "nep.in",
     if time_budget is not None:
         cfg["time_budget"] = float(time_budget)
     if export_legacy is None:
-        export_legacy = cfg.get("charge_mode") == 2
+        export_legacy = (cfg.get("charge_mode") == 2 and
+                         cfg.get("energy_reference_mode") == "zero")
+    if export_legacy and cfg["charge_mode"] != 2:
+        raise ValueError("export_legacy needs model qnep2")
     # keep the input nep.in next to the outputs (see train_qnep)
     if rank == 0:
         target = os.path.join(output_dir, "nep.in")
@@ -210,23 +212,30 @@ def train_qnep_ddp(config_file: str = "nep.in",
 
     my_train = [train_all[i] for i in _shard_indices(len(train_all), rank, world)]
     n_train_all = len(train_all)
-    if str(cfg.get("energy_reference_mode", "auto")).lower() == "zero":
+    er_mode = str(cfg.get("energy_reference_mode", "auto")).lower()
+    if er_mode == "zero":
         # 'energy_reference 0' in nep.in means "let b1 absorb the offset".
         # (Reading the file itself here bypassed that, so the "WPE-compatible"
         # setting was silently ignored on the multi-GPU path.)
         ref = np.zeros(len(cfg["type_names"]))
-    else:
+    elif er_mode == "auto":
         ref = compute_energy_reference(train_all, cfg["type_names"])
+    else:
+        ref = np.asarray([float(x) for x in er_mode.split(",")])
+        if ref.size != cfg["num_types"]:
+            raise ValueError("energy_reference needs one number per element")
+    if export_legacy and np.any(np.abs(ref) > 1e-8):
+        raise ValueError("export_legacy requires energy_reference 0")
     _log(f"data   : {n_frames} frames, {n_atoms} atoms -> "
          f"{len(my_train)}/rank", rank)
 
-    structs = preprocess_structures(my_train, cfg, np.float64, mode=neighbor_mode)
+    structs = training_structures(my_train, cfg, neighbor_mode)
     # MUST run before QNEPDataStore: StreamDataStore MOVES each frame's pair
     # lists into its own tensors, leaving the dicts without pair_i_rad.
     max_nn_r, max_nn_a = compute_max_neighbors(structs)
     store = QNEPDataStore(structs, dev, dt, cfg, neighbor_mode=neighbor_mode)
     if val_frames:
-        vs = preprocess_structures(val_frames, cfg, np.float64, mode=neighbor_mode)
+        vs = training_structures(val_frames, cfg, neighbor_mode)
         vr, va = compute_max_neighbors(vs)
         max_nn_r, max_nn_a = max(max_nn_r, vr), max(max_nn_a, va)
         # validation frames are sharded too; metrics are all-reduced
@@ -255,8 +264,10 @@ def train_qnep_ddp(config_file: str = "nep.in",
         start_epoch = int(ck.get("epoch", 0))
     elif finetune_from:
         from .model import load_qnep_txt
-        model.load_state_dict(load_qnep_txt(finetune_from).state_dict(),
-                              strict=False)
+        initial = load_qnep_txt(finetune_from)
+        if initial.charge_mode != model.charge_mode or initial.type_names != model.type_names:
+            raise ValueError("finetune model and element order must match nep.in")
+        model.load_state_dict(initial.state_dict(), strict=False)
     # Every rank must start from identical weights.
     for p in model.parameters():
         dist.broadcast(p.data, src=0)
@@ -566,11 +577,11 @@ def train_qnep_ddp(config_file: str = "nep.in",
         if (epoch + 1) % interval == 0:
             cur = {"loss": train_loss, "rmse_e": rmse_e, "rmse_f": rmse_f,
                    "rmse_v": rmse_v, "rmse_q": rmse_q, "q_mag": q_mag}
-            _log(f"epoch {epoch + 1:6d} | s{stage} | {_fmt_metrics(cur)} | "
+            _log(f"epoch {epoch + 1:6d} | s{stage} | {_fmt_metrics(cur, raw.charge_mode)} | "
                  f"{time.time() - t_epoch:.0f}s | "
                  f"{(t_steps / max(n_steps, 1)) * 1e3:.0f} ms/step", rank)
             if val is not None:
-                _log(f"{'':18s}| val | {_fmt_metrics(val)}", rank)
+                _log(f"{'':18s}| val | {_fmt_metrics(val, raw.charge_mode)}", rank)
 
         if rank == 0 and (epoch + 1) % max(1, checkpoint_interval) == 0:
             torch.save({"model": raw.state_dict(),
@@ -594,7 +605,7 @@ def train_qnep_ddp(config_file: str = "nep.in",
     if rank == 0:
         _save(raw, output_dir, max_nn_r, max_nn_a, "nep_final.txt",
               export_legacy)
-        metrics = {"epochs_run": epochs, "run_seed": run_seed,
+        metrics = {"model": raw.model_name, "epochs_run": epochs, "run_seed": run_seed,
                    "world_size": world, "rmse_e": rmse_e, "rmse_f": rmse_f,
                    "rmse_v": rmse_v,
                    "wall_seconds": round(time.time() - t_start, 1)}

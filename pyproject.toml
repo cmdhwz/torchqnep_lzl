@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "torchnep-qnep"
 version = "0.1.0"
-description = "Fast qNEP (GPUMD model qnep3) trainer built on TorchNEP"
+description = "GPUMD-compatible NEP4 and qNEP2/qNEP3 training with TorchNEP"
 requires-python = ">=3.9"
 dependencies = ["torch>=2.0", "numpy>=1.23", "torchnep>=1.0.7"]
 
