@@ -18,7 +18,10 @@ def _check(result):
 
 @lru_cache(maxsize=8)
 def _compile(arch, defines, extra):
-    source = Path(__file__).with_name("fast.cu").read_bytes() + extra.encode()
+    source = (
+        b"\n".join(Path(__file__).with_name(f).read_bytes() for f in ("fast.cu", "step.cu"))
+        + extra.encode()
+    )
     prog = _check(nvrtc.nvrtcCreateProgram(source, b"fast.cu", 0, [], []))
     try:
         args = [
@@ -75,8 +78,11 @@ class Kernels:
                 self.functions[name] = _check(
                     driver.cuModuleGetFunction(self.module, name.encode())
                 )
-            for tensor in args:
-                if isinstance(tensor, torch.Tensor) and (
+
+            def pointer(tensor):
+                if tensor is None:
+                    return None
+                if (
                     not tensor.is_contiguous()
                     or tensor.dtype not in (torch.float32, torch.int32)
                     or tensor.device.index != torch.cuda.current_device()
@@ -84,14 +90,19 @@ class Kernels:
                     raise ValueError(
                         f"{name} needs contiguous FP32 or int32 tensors on {self.device}"
                     )
-            params = [
-                (
-                    ctypes.c_int(x)
-                    if isinstance(x, int)
-                    else ctypes.c_void_p(None if x is None else x.data_ptr())
-                )
-                for x in args
-            ]
+                return tensor.data_ptr()
+
+            def pack(arg):
+                if isinstance(arg, int):
+                    return ctypes.c_int(arg)
+                if isinstance(arg, float):
+                    return ctypes.c_float(arg)
+                if isinstance(arg, tuple):
+                    # Pass the NetworkWeights pointer table as a struct by value.
+                    return (ctypes.c_void_p * len(arg))(*(pointer(t) for t in arg))
+                return ctypes.c_void_p(pointer(arg))
+
+            params = [pack(x) for x in args]
             pointers = (ctypes.c_void_p * len(params))(*(ctypes.addressof(p) for p in params))
             stream = torch.cuda.current_stream(self.device).cuda_stream
             _check(
@@ -161,13 +172,29 @@ def _invariants(model):
             yield terms
 
 
-def _polynomials(model):
-    # Each monomial contributes to the descriptor, its gradient, and a
-    # Hessian-vector product for backprop through the analytical force.
-    # Generate all three from the same terms to keep the chain rule explicit.
+def _groups(model):
+    """Group channels sharing a spherical harmonic. Different groups can
+    write separate gradient ranges without atomics."""
+    groups = []
+    for channel, terms in enumerate(_invariants(model)):
+        lm = {k for _, indices in terms for k in indices}
+        channels = {channel: terms}
+        keep = []
+        for old, sub in groups:
+            if old & lm:
+                lm |= old
+                channels.update(sub)
+            else:
+                keep.append((old, sub))
+        groups = keep + [(lm, channels)]
+    return groups
+
+
+def _group_code(lm, channels):
+    # Differentiate each monomial once for the descriptor gradient and
+    # twice for the Hessian-vector product through the analytical force.
     desc, grad, back = [], [], []
-    channels = list(_invariants(model))
-    for channel, terms in enumerate(channels):
+    for channel, terms in sorted(channels.items()):
         for c, indices in terms:
 
             def product(*skip):
@@ -182,28 +209,47 @@ def _polynomials(model):
                 for j, l in enumerate(indices):
                     if i != j:
                         back.append(f"z[{k}]+=p[{channel}]*v[{l}*NA]*{product(i,j)};")
+    load = "".join(f"p[{k}]=fp[base+{k}*NA];" for k in channels)
+    store = "".join(f"output[base+{k}*NA]=y[{k}];" for k in channels)
+    dz = "".join(
+        f"ds[offset+{k}*NA]=mode==3 ? dw[offset+{k}*NA]+z[{k}] : z[{k}];" for k in sorted(lm)
+    )
     return f"""
-KERNEL angular(F s,F fp,F dw,float* output,float* ds,int mode) {{
-    int r=blockIdx.x*blockDim.x+threadIdx.x;
-    if(r>=A*NA) return;
-    int i=blockIdx.y*A*NA+r;
-    int base=(i/NA)*{len(channels)}*NA+i%NA;
-    int offset=(i/NA)*M*NA+i%NA;
-    F x=s+offset;
-    float p[{len(channels)}], y[{len(channels)}]={{}}, z[M]={{}};
     if(mode==0) {{
         {"".join(desc)}
     }} else {{
-        for(int k=0;k<{len(channels)};++k) p[k]=fp[base+k*NA];
-        if(mode==1) {{
+        {load}
+        if(mode==1 || mode==3) {{
             {"".join(grad)}
         }} else {{
             F v=dw+offset;
             {"".join(back)}
         }}
-        for(int k=0;k<M;++k) ds[offset+k*NA]=z[k];
+        {dz}
     }}
-    if(mode!=1) for(int k=0;k<{len(channels)};++k) output[base+k*NA]=y[k];
+    if(mode==0 || mode==2) {{ {store} }}
+    return;
+"""
+
+
+def _polynomials(model):
+    groups = _groups(model)
+    code = "".join(
+        f"if(group=={t}) {{ {_group_code(lm,channels)} }}"
+        for t, (lm, channels) in enumerate(groups)
+    )
+    return f"""
+KERNEL angular(F s,F fp,F dw,float* output,float* ds,int mode,int packed) {{
+    int blocks=(A*NA+31)/32;
+    int warp=(blockIdx.x*blockDim.x+threadIdx.x)/32;int r=(warp%blocks)*32+threadIdx.x%32;
+    int group=warp/blocks;
+    if(r>=A*NA) return;
+    int i=blockIdx.y*A*NA+r;
+    int base=(i/NA)*(packed?DIM:DIM-NR)+(packed?NR:0)+i%NA;
+    int offset=(i/NA)*M*NA+i%NA;
+    F x=s+offset;
+    float p[(DIM-NR)/NA], y[(DIM-NR)/NA]={{}}, z[M]={{}};
+    {code}
 }}
 """
 

@@ -326,8 +326,12 @@ def train_qnep(config_file: str = "nep.in",
             "--export-legacy).")
 
     t0 = time.time()
-    structs = training_structures(train_frames, cfg, neighbor_mode)
-    structs_val = training_structures(val_frames, cfg, neighbor_mode) if val_frames else None
+    # Let the two splits share the preprocessing pool. Each structure is
+    # wrapped and filtered individually, with no cross-frame statistics.
+    structs = training_structures(train_frames + (val_frames or []), cfg, neighbor_mode)
+    structs_val = structs[n_train:] if val_frames else None
+    if structs_val:
+        del structs[n_train:]
     _log(f"neighbor lists ({neighbor_mode}): {_timed(t0)}")
     max_nn_r, max_nn_a = compute_max_neighbors(structs)
     if structs_val:
@@ -515,9 +519,8 @@ def train_qnep(config_file: str = "nep.in",
     if compilation is not None:
         t0 = time.perf_counter()
         try:
-            compilation.result()
             with torch.cuda.device(dev):
-                cache, val_cache = prepare(model, store, store_val, max(batch_s1, batch_s2))
+                cache, val_cache = prepare(model, store, store_val, max(batch_s1, batch_s2), compilation)
                 graph = StepGraph(cache, batch_size, lambdas, tw_t, max_gn, optim=optim)
                 if val_cache is not None and epochs - start_epoch > valid_interval:
                     validate = ValidationGraph(val_cache, batch_size, lambdas, tw_t)
@@ -666,7 +669,7 @@ def train_qnep(config_file: str = "nep.in",
                    "rmse_v": rmse_v, "rmse_q": rmse_q, "q_mag": q_mag}
             ms_step = (t_steps / max(n_steps, 1)) * 1e3
             _log(f"epoch {epoch + 1:6d} | s{stage} | {_fmt_metrics(cur)} | "
-                 f"{_timed(t_epoch)} | {ms_step:.0f} ms/step")
+                 f"{_timed(t_epoch)} | {ms_step:.3f} ms/step")
             if val is not None:
                 _log(f"{'':18s}| val | {_fmt_metrics(val)}")
         history.append(dict(epoch=epoch + 1, stage=stage, loss=train_loss,
@@ -908,7 +911,13 @@ def _regularizers(model, weight_decay: float):
     n = sum(p.numel() for p in parameters)
     if n == 0:
         return 0.0, 0.0
-    # Keep the original per-tensor reductions and transfer all sums once.
+    if parameters[0].is_cuda:
+        # Only used for logging. A single flat reduction avoids two kernel
+        # launches per parameter (and more for each additional species).
+        flat = torch.cat([p.reshape(-1) for p in parameters])
+        s1, s2 = torch.stack((flat.abs().sum(), flat.square().sum())).tolist()
+        return weight_decay * s1 / n, weight_decay * (s2 / n) ** 0.5
+    # Keep the original per-tensor reductions on the CPU.
     totals = torch.stack([x for p in parameters for x in (p.abs().sum(), p.square().sum())])
     values = totals.tolist()
     s1, s2 = sum(values[::2]), sum(values[1::2])

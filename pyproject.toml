@@ -19,4 +19,4 @@ qnep-train = "torchnep_qnep.__main__:main"
 packages = ["torchnep_qnep"]
 
 [tool.setuptools.package-data]
-torchnep_qnep = ["fast.cu"]
+torchnep_qnep = ["fast.cu", "step.cu"]

@@ -6,6 +6,28 @@
 using F = const float *;
 using I = const int *;
 
+// Vector loads reduce repeated gathers of the same center gradient.
+// For very wide descriptors avoid keeping the entire row in registers.
+template <int LEN, bool PACK = (LEN % 4 == 0 && LEN <= 256)> struct VectorGather {
+    F src;
+    __device__ VectorGather(F p) : src(p) {}
+    __device__ __forceinline__ float operator[](int i) const { return src[i]; }
+};
+template <int LEN> struct VectorGather<LEN, true> {
+    float values[LEN];
+    __device__ __forceinline__ VectorGather(F p) {
+#pragma unroll
+        for (int i = 0; i < LEN; i += 4) {
+            float4 x = reinterpret_cast<const float4 *>(p)[i / 4];
+            values[i] = x.x;
+            values[i + 1] = x.y;
+            values[i + 2] = x.z;
+            values[i + 3] = x.w;
+        }
+    }
+    __device__ __forceinline__ float operator[](int i) const { return values[i]; }
+};
+
 // Pairs are sorted by frame and type pair. Geometry columns are the K
 // basis values, K derivatives, displacement, inverse distance, then (for
 // angular pairs) the harmonics and ZBL force.
@@ -39,7 +61,7 @@ __device__ __forceinline__ void gradients(float, float, float, float3 *);
 // descriptor weights. Propagate both g and g' adjoints to c in tiles_ang.
 template <int N, int K, int L, bool BACK>
 __device__ void forces(I ids, I starts, I pair, F geo, F g, F w, float *force, float *virial,
-                       float *dw, float *dg, int stride, int capacity) {
+                       float *dw, float *dg, int stride, int capacity, bool compact) {
     int b = blockIdx.y, f = ids[b], p = blockIdx.x * blockDim.x + threadIdx.x;
     int r = starts[f] + p;
     if (r >= starts[f + 1])
@@ -61,7 +83,7 @@ __device__ void forces(I ids, I starts, I pair, F geo, F g, F w, float *force, f
         v = force[i * 3 + 1] - force[j * 3 + 1];
         h = force[i * 3 + 2] - force[j * 3 + 2];
         if (virial) {
-            F a = virial + 9 * j;
+            F a = virial + 9 * (compact ? b : j);
             u -= x * a[0] + y * a[3] + z * a[6];
             v -= x * a[1] + y * a[4] + z * a[7];
             h -= x * a[2] + y * a[5] + z * a[8];
@@ -135,20 +157,22 @@ __device__ void forces(I ids, I starts, I pair, F geo, F g, F w, float *force, f
             if (virial) {
 #pragma unroll
                 for (int m = 0; m < 3; ++m)
-                    atomicAdd(virial + 9 * j + 3 * m + k, -rij[m] * vec[k]);
+                    if (!compact || m == k || (m + 1) % 3 == k)
+                        atomicAdd(virial + 9 * j + 3 * m + k, -rij[m] * vec[k]);
             }
         }
     }
 }
 
 KERNEL force_ang(I ids, I starts, I pair, F geo, F g, F w, float *force, float *virial, int stride,
-                 int cap) {
+                 int cap, int compact) {
     forces<NA, KA, M, false>(ids, starts, pair, geo, g, w, force, virial, nullptr, nullptr, stride,
-                             cap);
+                             cap, compact);
 }
 KERNEL adjoint_ang(I ids, I starts, I pair, F geo, F g, F w, float *force, float *virial, float *dw,
-                   float *dg, int stride, int cap) {
-    forces<NA, KA, M, true>(ids, starts, pair, geo, g, w, force, virial, dw, dg, stride, cap);
+                   float *dg, int stride, int cap, int compact) {
+    forces<NA, KA, M, true>(ids, starts, pair, geo, g, w, force, virial, dw, dg, stride, cap,
+                            compact);
 }
 
 // For fixed geometry reciprocal electrostatics is quadratic in the charges.
@@ -167,20 +191,35 @@ KERNEL electro(I ids, I nat, I offsets, F H, F q, float *values, int stride, int
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
     if (i >= n)
         return;
-    float val[10] = {};
+    const float4 *C = reinterpret_cast<const float4 *>(H);
+    const float4 *V = reinterpret_cast<const float4 *>(H + stride * 4);
+    const float2 *U = reinterpret_cast<const float2 *>(H + stride * 8);
+    float v[10] = {};
+#pragma unroll 3
     for (int j = lane; j < n; j += 32) {
+        int r = offsets[f] + i * n + j;
         float charge = q[b * A + j];
-        int row = offsets[f] + i * n + j;
-#pragma unroll
-        for (int k = 0; k < 10; ++k)
-            if (k < 4 || virial)
-                val[k] += H[k * stride + row] * charge;
+        float4 c = C[r];
+        v[0] += c.x * charge;
+        v[1] += c.y * charge;
+        v[2] += c.z * charge;
+        v[3] += c.w * charge;
+        if (virial) {
+            float4 a = V[r];
+            float2 u = U[r];
+            v[4] += a.x * charge;
+            v[5] += a.y * charge;
+            v[6] += a.z * charge;
+            v[7] += a.w * charge;
+            v[8] += u.x * charge;
+            v[9] += u.y * charge;
+        }
     }
 #pragma unroll
     for (int k = 0; k < 10; ++k) {
-        float v = reduce(val[k]);
+        float val = reduce(v[k]);
         if (!lane)
-            values[(b * A + i) * 10 + k] = v;
+            values[(b * A + i) * 10 + k] = val;
     }
 }
 
@@ -191,12 +230,14 @@ KERNEL electro_back(I ids, I nat, I offsets, F H, F q, float *dq, int stride, F 
     if (i >= n)
         return;
     float v = 0;
+#pragma unroll 4
     for (int j = lane; j < n; j += 32) {
         int row = offsets[f] + i * n + j, a = b * A + j;
-        v += H[row] * dp[a];
-#pragma unroll
-        for (int k = 0; k < 3; ++k)
-            v -= H[(k + 1) * stride + row] * (q[a] * df[a * 3 + k]);
+        float4 c = reinterpret_cast<const float4 *>(H)[row];
+        v += c.x * dp[a];
+        v -= c.y * (q[a] * df[a * 3]);
+        v -= c.z * (q[a] * df[a * 3 + 1]);
+        v -= c.w * (q[a] * df[a * 3 + 2]);
     }
     v = reduce(v);
     if (!lane) {
@@ -212,55 +253,72 @@ KERNEL electro_back(I ids, I nat, I offsets, F H, F q, float *dq, int stride, F 
         dq[a] = v;
     }
 }
-
-// A warp owns a centre atom. Load the radial factors for 32 neighbours
-// cooperatively, then broadcast them to the harmonic lanes.
-KERNEL sum_ang(I ids, I starts, I rows, I order, F harmonics, F g, F dir, float *s, int cap) {
-    int b = blockIdx.y, f = ids[b], i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    if (i >= A)
-        return;
-    int first = rows[f * (A + 1) + i], last = rows[f * (A + 1) + i + 1], lane = threadIdx.x % 32;
+// One block per center loads 32 neighbors at a time. X contains the
+// radial factors and Y the harmonics. In the adjoint, use the two
+// terms from differentiating their product along the force residual.
+template <bool BACK>
+__device__ void center_sum(I ids, I starts, I rows, I order, F harmonics, F g, F dir, float *s,
+                           int cap) {
+    constexpr int COL = (NA * M + 127) / 128;
+    int b = blockIdx.y, f = ids[b], a = blockIdx.x;
+    int first = rows[f * (A + 1) + a], last = rows[f * (A + 1) + a + 1], lane = threadIdx.x % 32,
+        warp = threadIdx.x / 32;
     int base = starts[f];
     g += b * cap * 2 * NA;
-    for (int q = 0; q < M; q += 32) {
-        int l = q + lane;
-        float total[NA] = {};
-        for (int t = first; t < last; t += 32) {
-            int count = min(32, last - t);
-            int p = lane < count ? order[base + t + lane] : 0;
-            float v[NA], d[NA];
+    __shared__ float X[32][NA], DX[32][NA], Y[32][M], DY[32][M];
+    float sum[COL] = {};
+    for (int t = first; t < last; t += 32) {
+        int count = min(32, last - t);
+        int p = lane < count ? order[base + t + lane] : 0;
 #pragma unroll
-            for (int n = 0; n < NA; ++n) {
-                v[n] = g[n * cap + p];
-                if (dir)
-                    d[n] = g[(n + NA) * cap + p];
+        for (int n = warp; n < NA; n += 4) {
+            X[lane][n] = g[n * cap + p];
+            if (BACK)
+                DX[lane][n] = g[(n + NA) * cap + p];
+        }
+#pragma unroll
+        for (int i = warp; i < 32; i += 4) {
+            if (i >= count)
+                break;
+            int id = __shfl_sync(0xffffffff, p, i);
+            float dr = BACK ? dir[(b * cap + id) * (M + 1)] : 0.f;
+#pragma unroll
+            for (int j = lane; j < M; j += 32) {
+                float y = harmonics[(base + t + i) * M + j];
+                if (BACK) {
+                    Y[i][j] = dir[(b * cap + id) * (M + 1) + 1 + j];
+                    DY[i][j] = y * dr;
+                } else
+                    Y[i][j] = y;
             }
-            float u = dir ? dir[(b * cap + p) * (M + 1)] : 0.f;
-#pragma unroll 4
-            for (int j = 0; j < count; ++j) {
-                int at = (base + t + j) * M + l;
-                if (dir) {
-                    int id = __shfl_sync(0xffffffff, p, j);
-                    float dot = l < M ? dir[(b * cap + id) * (M + 1) + l + 1] : 0.f;
-                    float dr = __shfl_sync(0xffffffff, u, j) * (l < M ? harmonics[at] : 0.f);
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int i = 0; i < count; ++i) {
 #pragma unroll
-                    for (int n = 0; n < NA; ++n)
-                        total[n] += __shfl_sync(0xffffffff, v[n], j) * dot +
-                                    __shfl_sync(0xffffffff, d[n], j) * dr;
-                } else {
-                    float y = l < M ? harmonics[at] : 0;
-#pragma unroll
-                    for (int n = 0; n < NA; ++n)
-                        total[n] += __shfl_sync(0xffffffff, v[n], j) * y;
+            for (int k = 0; k < COL; ++k) {
+                int j = threadIdx.x + k * 128, n = j % NA, l = j / NA;
+                if (l < M) {
+                    sum[k] += X[i][n] * Y[i][l];
+                    if (BACK)
+                        sum[k] += DX[i][n] * DY[i][l];
                 }
             }
         }
-        if (l < M) {
-#pragma unroll
-            for (int n = 0; n < NA; ++n)
-                s[((b * A + i) * M + l) * NA + n] = total[n];
-        }
+        __syncthreads();
     }
+#pragma unroll
+    for (int k = 0; k < COL; ++k) {
+        int j = threadIdx.x + k * 128;
+        if (j < M * NA)
+            s[(b * A + a) * M * NA + j] = sum[k];
+    }
+}
+KERNEL sum_ang(I ids, I starts, I rows, I order, F harmonics, F g, F dir, float *s, int cap) {
+    if (dir)
+        center_sum<true>(ids, starts, rows, order, harmonics, g, dir, s, cap);
+    else
+        center_sum<false>(ids, starts, rows, order, harmonics, g, dir, s, cap);
 }
 
 // Pairs are sorted by (frame, type pair). Each block contracts one
@@ -282,6 +340,7 @@ KERNEL tiles_ang(I ids, I starts, I pair, F geo, I tiles, F ds, F dg, float *dc,
 #pragma unroll
         for (int k = 0; k < 2 * K; ++k)
             X[k][lane] = geo[k * stride + r];
+        VectorGather<N * L> x(ds + i * L * N);
         float v[N];
 #pragma unroll
         for (int n = 0; n < N; ++n)
@@ -291,7 +350,7 @@ KERNEL tiles_ang(I ids, I starts, I pair, F geo, I tiles, F ds, F dg, float *dc,
             float y = geo[(2 * K + 4 + l) * stride + r];
 #pragma unroll
             for (int n = 0; n < N; ++n)
-                v[n] += y * ds[(i * L + l) * N + n];
+                v[n] += y * x[l * N + n];
         }
 #pragma unroll
         for (int n = 0; n < N; ++n) {
@@ -479,7 +538,7 @@ KERNEL response_back(I ids, I map, F h, F pot, F w, F heads, F scaler, float *fp
 // The adjoint of the force has the same contraction, with a directional
 // derivative of the basis in place of B. The two dC terms are outer products.
 #define RK (NT * KR)
-KERNEL radial(I ids, I loc, F c, F basis, float *r, int batch_order) {
+KERNEL radial(I ids, I loc, F c, F basis, float *r, int batch_order, int pitch) {
     int a = (blockIdx.x * blockDim.x + threadIdx.x) / 16, lane = threadIdx.x % 16;
     if (a >= A || lane >= NR)
         return;
@@ -492,10 +551,10 @@ KERNEL radial(I ids, I loc, F c, F basis, float *r, int batch_order) {
         for (int k = 0; k < RK; ++k)
             v += w[k] * x[k];
     }
-    r[(b * A + a) * NR + lane] = v;
+    r[(b * A + a) * pitch + lane] = v;
 }
 
-KERNEL radial_weights(I ids, I loc, F c, F w, float *wc) {
+KERNEL radial_weights(I ids, I loc, F c, F w, float *wc, int pitch) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= A * RK)
         return;
@@ -505,7 +564,7 @@ KERNEL radial_weights(I ids, I loc, F c, F w, float *wc) {
     float v = 0;
 #pragma unroll
     for (int n = 0; n < NR; ++n)
-        v += c[(t * NR + n) * RK + k] * w[(b * A + a) * NR + n];
+        v += c[(t * NR + n) * RK + k] * w[(b * A + a) * pitch + n];
     wc[b * A * RK + i] = v;
 }
 
@@ -579,7 +638,7 @@ KERNEL radial_direction(I ids, I starts, I rows, F deriv, F direction, float *db
 
 // One block per input/output species pair and structure. Cache small
 // panels in shared memory to reuse each factor across the outer product.
-KERNEL radial_dc(I ids, I members, I offsets, F x, F y, float *dc, int batch_order) {
+KERNEL radial_dc(I ids, I members, I offsets, F x, F y, float *dc, int batch_order, int pitch) {
     int b = blockIdx.y, f = ids[b], t = blockIdx.x / NT, u = blockIdx.x % NT, lane = threadIdx.x;
     int first = offsets[f * (NT + 1) + t], last = offsets[f * (NT + 1) + t + 1];
     if (first == last)
@@ -593,7 +652,7 @@ KERNEL radial_dc(I ids, I members, I offsets, F x, F y, float *dc, int batch_ord
             if (k < KR)
                 X[m][k] = x[((batch_order ? b : f) * A + a) * RK + u * KR + k];
             if (k < NR)
-                Y[m][k] = y[(b * A + a) * NR + k];
+                Y[m][k] = y[(b * A + a) * pitch + k];
         }
         __syncthreads();
 #pragma unroll

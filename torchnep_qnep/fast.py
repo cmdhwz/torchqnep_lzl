@@ -8,6 +8,7 @@ differentiated afresh on each step. No state is added to model checkpoints.
 from __future__ import annotations
 
 import numpy as np
+from .pipeline import PackedStep
 import torch
 from torchnep import ops
 
@@ -16,7 +17,6 @@ from .model import K_C_SP
 
 class _RadialGeometry:
     def __init__(self, cache, store):
-        self.run = cache.run
         self.a = cache.atoms
         m = cache.model
         self.nt = m.num_types
@@ -50,7 +50,7 @@ class _RadialGeometry:
 
     def contract(self, ids, c, x, dynamic):
         out = c.new_empty(len(ids) * self.a, self.nr)
-        self.run("radial", self.a * 16, len(ids), ids, self.loc, c, x, out, dynamic)
+        self.run("radial", self.a * 16, len(ids), ids, self.loc, c, x, out, dynamic, self.nr)
         return out
 
     def gradient(self, ids, c, x, y, dynamic):
@@ -66,6 +66,7 @@ class _RadialGeometry:
             y.contiguous(),
             dc,
             dynamic,
+            self.nr,
         )
         return dc
 
@@ -108,7 +109,7 @@ class _RadialForces(torch.autograd.Function):
         wc = w.new_empty(len(w), r.nt * r.kr)
         f = w.new_zeros(len(w), 3)
         v = w.new_zeros(len(ids), 9) if virial else None
-        r.run("radial_weights", wc.numel() // len(ids), len(ids), ids, r.loc, c, w, wc)
+        r.run("radial_weights", wc.numel() // len(ids), len(ids), ids, r.loc, c, w, wc, r.nr)
         r.pair_op(ids, wc, f, v, None)
         ctx.save_for_backward(c, w, ids)
         ctx.rad = r
@@ -138,7 +139,6 @@ class _RadialForces(torch.autograd.Function):
 
 class _AngularGeometry:
     def __init__(self, cache, store, channels, width, lm):
-        self.run = cache.run
         self.atoms = cache.atoms
         self.num_types = cache.model.num_types
         self.channels, self.lm = channels, lm
@@ -206,7 +206,7 @@ class _AngularGeometry:
     def aggregate(self, ids, g, direction, result):
         self.run(
             "sum_ang",
-            self.atoms * 32,
+            self.atoms * 128,
             len(ids),
             ids,
             self.starts,
@@ -219,7 +219,7 @@ class _AngularGeometry:
             self.capacity,
         )
 
-    def launch(self, name, ids, *args):
+    def launch(self, name, ids, *args, compact=False):
         self.run(
             name + "_ang",
             self.capacity,
@@ -231,6 +231,7 @@ class _AngularGeometry:
             *args,
             self.stride,
             self.capacity,
+            *((int(compact),) if name != "moment" else ()),
         )
 
 
@@ -251,6 +252,9 @@ class _Moments(torch.autograd.Function):
         (ids,) = ctx.saved_tensors
         p = ctx.pairs
         dc = ds.new_zeros(ctx.shape)
+        ds = ds.contiguous()
+        if ds.data_ptr() % 16:
+            ds = ds.clone()
         p.run(
             "tiles_ang",
             p.tiles.shape[1] * 128,
@@ -260,7 +264,7 @@ class _Moments(torch.autograd.Function):
             p.pair,
             p.geo,
             p.tiles,
-            ds.contiguous(),
+            ds,
             dg.contiguous(),
             dc,
             p.stride,
@@ -448,14 +452,13 @@ class _Response(torch.autograd.Function):
 
 class Geometry:
     @torch.no_grad()
-    def __init__(self, model, store):
-        from .kernels import Kernels
+    def __init__(self, model, store, compilation=None):
+        from .kernels import Kernels, _groups
 
         self.model = model
         self.has_virial = store.has_virial
         dev = self.device = store.device
         a = self.atoms = int(store._nat.max())
-        self.run = Kernels(dev, model, a)
         self.rad = _RadialGeometry(self, store)
         self.ang = _AngularGeometry(
             self, store, model.n_max_angular + 1, model.basis_size_angular + 1, model.num_lm
@@ -512,8 +515,32 @@ class Geometry:
         self.rad.offsets[:, 1:] = torch.stack(
             [(self.locations == i).sum(1) for i in range(model.num_types)], 1
         ).cumsum(1)
+        # Pad only the tile index, never the atoms within a species.
+        self.rad.tiles = self.rad.offsets.new_zeros(store.n, a // 16 + model.num_types, 3)
+        atoms = self.rad.offsets[:, 1:] - self.rad.offsets[:, :-1]
+        tiles = (atoms + 15) // 16
+        slot, typ = torch.where(tiles)
+        count = tiles[slot, typ]
+        rank = torch.arange(count.sum(), device=dev) - torch.repeat_interleave(
+            count.cumsum(0) - count, count
+        )
+        index = torch.repeat_interleave((tiles.cumsum(1) - tiles)[slot, typ], count) + rank
+        slot, typ = torch.repeat_interleave(slot, count), torch.repeat_interleave(typ, count)
+        self.rad.tiles[slot, index] = torch.stack(
+            (
+                self.rad.offsets[slot, typ] + rank * 16,
+                (atoms[slot, typ] - rank * 16).clamp_max(16),
+                typ,
+            ),
+            1,
+        ).int()
         self.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=dev)
         self._build_electro(store)
+        # Cache construction uses only PyTorch and can run while NVRTC is busy.
+        if compilation is not None:
+            compilation.result()
+        self.run = self.rad.run = self.ang.run = Kernels(dev, model, a)
+        self.angular_threads = ((a * self.ang.channels + 31) // 32) * 32 * len(_groups(model))
 
     def _build_electro(self, store):
         # C_ij = K sum_k G cos(phase_i - phase_j). B has the corresponding
@@ -550,7 +577,11 @@ class Geometry:
                     odd = 1 <= col <= 3
                     raw = ((sin if odd else cos) * weight) @ cos.mT
                     mat = (raw - raw.mT if odd else raw + raw.mT) * 0.5
-                    self.matrix[col].index_copy_(0, rows, mat.flatten())
+                    # Interleave (C, Bx, By, Bz) and two virial groups
+                    # for the float4/float2 reads in the electrostatic kernels.
+                    start_col = (col // 4) * 4
+                    block = self.matrix[start_col : start_col + 4]
+                    block.view(-1, len(block))[:, col % 4].index_copy_(0, rows, mat.flatten())
 
     def electro(self, name, ids, src, dst, *args):
         self.run(
@@ -571,7 +602,7 @@ class Geometry:
         mode = 0 if fp is None else 1 if dw is None else 2
         ds = torch.empty_like(s) if mode else None
         y = s.new_empty(len(s), self.model.dim - self.model.dim_radial) if mode != 1 else None
-        self.run("angular", self.atoms * s.size(2), len(s) // self.atoms, s, fp, dw, y, ds, mode)
+        self.run("angular", self.angular_threads, len(s) // self.atoms, s, fp, dw, y, ds, mode, 0)
         return y, ds
 
     def forward(self, ids, virial=True, project=True, parameters=None):
@@ -667,6 +698,7 @@ def cache_bytes(model, store, batch_size):
         matrix,
         store.n * int(store._nat.max()) * (16 + 2 * model.num_types),
         store.n * 2 * (model.num_types**2 + int(store._nang.max()) // 128),
+        store.n * 3 * (int(store._nat.max()) // 16 + model.num_types),
     ]
     words = sum(fields)
     # Keep kernel indexing signed int32, including the padded workspaces.
@@ -698,6 +730,8 @@ def _check_inputs(model, store, validation, batch_size):
         raise ValueError("requires full FP32 matrix multiplication")
     if model.c_param_3 is None or model.l_max_3b < (2 if model.has_q_222 or model.has_q_112 else 1):
         raise ValueError("unsupported angular channels")
+    if model.num_types > 128:
+        raise ValueError("too many species for the fitting parameter table")
     if model.num_neurons > 128 or model.dim > 256 or model.num_lm > 80:
         raise ValueError("network too wide for fused kernels")
     stores = [s for s in (store, validation) if s is not None]
@@ -746,10 +780,10 @@ def precompile(model, store, validation, batch_size):
     return job
 
 
-def prepare(model, store, validation, batch_size):
+def prepare(model, store, validation, batch_size, compilation=None):
     """Prepare both splits before any training steps, or report a fallback."""
     _check_inputs(model, store, validation, batch_size)
-    train = Geometry(model, store)
+    train = Geometry(model, store, compilation)
     valid = Geometry(model, validation) if validation is not None else None
     return train, valid
 
@@ -773,8 +807,10 @@ class ValidationGraph:
         self.ids = self.groups[0].clone()
         self.active = self.masks[0].clone()
 
+        self.packed = PackedStep(cache, lambdas, type_weight)
+
         def step():
-            return objective(cache, self.ids, self.active, lambdas, type_weight, training=False)[1]
+            return self.packed(self.ids, self.active, train=False)
 
         with torch.cuda.device(cache.device):
             self.graph = torch.cuda.CUDAGraph()
@@ -825,6 +861,13 @@ class StepGraph:
             self.bad = self.active.new_zeros(())
             self.lr = self.active.new_tensor(optim.param_groups[0]["lr"])
         self.params = [p for p in cache.model.parameters() if p.requires_grad]
+        # The packed loss normalizes over the active frames in each block.
+        # Bound this loop and retain autograd for partially frozen models.
+        supported = size <= 64 and len(self.params) == 3 + cache.model.num_types * 3
+        self.packed = PackedStep(cache, lambdas, type_weight) if supported else None
+        self.accumulate = self.packed is not None and self.optimizer is not None
+        if self.accumulate:
+            self.stats = self.active.new_zeros(len(STAT_NAMES))
         with torch.cuda.device(cache.device):
             self._capture(warmup)
 
@@ -859,11 +902,17 @@ class StepGraph:
             torch.cuda.empty_cache()
             self.graph.capture_begin()
             try:
-                self.stats, self.finite = self._step()
-                if self.optimizer is not None:
-                    skip = (~self.finite).float()
+                if self.accumulate:
+                    self.stats, skip = self.packed(
+                        self.ids, self.active, clip=(self.max_norm, self.bad, self.stats)
+                    )
                     self._adam(skip)
-                    self.bad.add_(skip)
+                else:
+                    self.stats, self.finite = self._step()
+                    if self.optimizer is not None:
+                        skip = (~self.finite).float()
+                        self._adam(skip)
+                        self.bad.add_(skip)
             finally:
                 self.graph.capture_end()
         torch.cuda.current_stream(cache.device).wait_stream(stream)
@@ -887,19 +936,22 @@ class StepGraph:
         for p in self.params:
             if p is not cache.model.b1:
                 p.grad = None
-        # Use fresh autograd leaves on the capture stream. Aliases share
-        # storage with the optimizer, but no AccumulateGrad node with
-        # any preceding eager computation on the default stream.
-        leaves = {p: p.detach().requires_grad_() for p in self.params}
-        loss, stats = objective(
-            cache, ids, active, self.lambdas, self.type_weight, parameters=leaves
-        )
-        grads = torch.autograd.grad(loss, tuple(leaves.values()))
-        for p, grad in zip(self.params, grads):
-            if p is cache.model.b1:
-                p.grad.add_(grad)
-            else:
-                p.grad = grad.contiguous()
+        if self.packed is not None:
+            stats = self.packed(ids, active)
+        else:
+            # Use fresh autograd leaves on the capture stream. Aliases share
+            # storage with the optimizer, but no AccumulateGrad node with
+            # any preceding eager computation on the default stream.
+            leaves = {p: p.detach().requires_grad_() for p in self.params}
+            loss, stats = objective(
+                cache, ids, active, self.lambdas, self.type_weight, parameters=leaves
+            )
+            grads = torch.autograd.grad(loss, tuple(leaves.values()))
+            for p, grad in zip(self.params, grads):
+                if p is cache.model.b1:
+                    p.grad.add_(grad)
+                else:
+                    p.grad = grad.contiguous()
         if self.max_norm > 0:
             norm = torch.nn.utils.clip_grad_norm_(self.params, self.max_norm)
         else:
@@ -907,7 +959,7 @@ class StepGraph:
         return stats, torch.isfinite(norm)
 
     def epoch(self, chunks, optim, on_submitted=None):
-        sums = torch.zeros_like(self.stats)
+        sums = self.stats.zero_() if self.accumulate else torch.zeros_like(self.stats)
         bad = 0
         if self.optimizer is not None:
             if optim is not self.optimizer:
@@ -933,7 +985,8 @@ class StepGraph:
                     optim.step()
                 else:
                     bad += 1
-            sums.add_(self.stats)
+            if not self.accumulate:
+                sums.add_(self.stats)
             if len(chunk) < size:
                 self.active.fill_(1)
         # Formatting models holds the GIL. Start it only after the GPU
@@ -942,6 +995,8 @@ class StepGraph:
             on_submitted()
         if self.optimizer is not None:
             bad = int(self.bad.item())
+        if self.accumulate:
+            sums = sums.clone()
         return dict(zip(STAT_NAMES, sums.unbind())), bad
 
 
