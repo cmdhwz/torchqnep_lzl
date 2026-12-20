@@ -1,0 +1,957 @@
+"""Fast qNEP3 training loop (AdamW + analytical forces, two-stage schedule).
+
+Replaces GPUMD's separable natural-evolution strategy for the ``model qnep3``
+potential: the same architecture and the same loss terms, optimised with
+gradients instead of a population, which is what makes it fast.
+
+Loss (GPUMD's ``lambda_*`` weights, RMSE-averaged)::
+
+    L = lambda_e * RMSE_E + lambda_f * RMSE_F + lambda_v * RMSE_V
+      + lambda_q * RMSE_Q + weight_decay * ||theta||^2
+
+with
+    RMSE_E  per-atom energy over frames,
+    RMSE_F  per-component force over atoms (with per-element ``type_weight``),
+    RMSE_V  per-atom virial over frames (6 unique components),
+    RMSE_Q  per-atom total-charge residual, |sum_i q_i - charge_ref| / N.
+
+Two-stage schedule ("两步法"): stage 1 optimises forces with a larger LR and
+small batches; stage 2 lowers the LR, enlarges the batch and re-balances the
+weights toward energy.  Both are driven by the same ``nep.in``.  A wall-clock
+budget (``time_budget``) keeps the whole run inside the requested hour by
+scaling the epoch count to the measured step time.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from concurrent.futures import ThreadPoolExecutor
+import math
+import os
+import time
+import tempfile
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from torchnep.train import (compute_max_neighbors, compute_q_scaler,
+                            iter_collated, _VIRIAL_6)
+from .data import (QNEPDataStore, compute_energy_reference, read_qnep_xyz,
+                   training_structures)
+from .model import QNEPModel
+from .parse import describe, parse_qnep_in
+
+__all__ = ["train_qnep"]
+
+
+def _log(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def _timed(t0: float) -> str:
+    s = time.time() - t0
+    return f"{int(s // 60)}m{int(s % 60):02d}s"
+
+
+# ---------------------------------------------------------------------------
+# Config plumbing
+# ---------------------------------------------------------------------------
+def _stage_overrides(config: dict) -> Tuple[dict, dict]:
+    """Split the config into the stage-1 and stage-2 hyper-parameters."""
+    s1 = dict(
+        lr=config.get("lr", 0.01),
+        batch=config.get("batch_size", 32),
+        lambda_e=config.get("lambda_e", 0.01),
+        lambda_f=config.get("lambda_f", 1.0),
+        lambda_v=config.get("lambda_v", 0.01),
+        weight_decay=config.get("weight_decay", 1e-4),
+    )
+    s2 = dict(s1)
+    if config.get("stage2"):
+        s2.update(
+            lr=config.get("stage2_lr", 1e-3),
+            batch=config.get("stage2_batch_size") or s1["batch"],
+            lambda_e=config.get("stage2_pref_e", 1.0),
+            lambda_f=config.get("stage2_pref_f", 0.05),
+            lambda_v=config.get("stage2_pref_v", 0.1),
+            weight_decay=(config.get("stage2_weight_decay")
+                          if config.get("stage2_weight_decay") is not None
+                          else s1["weight_decay"]),
+        )
+    return s1, s2
+
+
+def _split_indices(n: int, valid_ratio: Optional[float], run_seed: int):
+    if not valid_ratio:
+        return list(range(n)), None
+    rng = np.random.default_rng(run_seed)
+    perm = rng.permutation(n)
+    n_val = max(1, int(round(valid_ratio * n)))
+    return sorted(perm[n_val:].tolist()), sorted(perm[:n_val].tolist())
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
+              cfg: dict, lambdas: dict,
+              backend: str = "auto") -> Dict[str, float]:
+    """Weighted loss + unweighted RMSEs on ``indices`` (no grad)."""
+    if not indices:
+        return {"loss": float("nan"), "rmse_e": float("nan"),
+                "rmse_f": float("nan"), "rmse_v": float("nan"),
+                "rmse_q": float("nan"), "q_mag": float("nan")}
+    was_training = model.training
+    model.eval()
+    dtype, dev = store.dtype, store.device
+    tw = cfg.get("type_weight")
+    tw_t = torch.tensor(tw, dtype=dtype, device=dev) if tw else None
+
+    se_e = n_e = se_f = n_f = se_v = n_v = se_q = n_q = 0.0
+    q_mag = 0.0
+    n_atoms = 0
+    for start in range(0, len(indices), batch_size):
+        idx = indices[start:start + batch_size]
+        batch = store.collate(idx)
+        out = model.compute_properties_qnep(
+            batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
+            batch["batch_koff"], need_forces=store.has_forces,
+            need_virial=store.has_virial, backend=backend)
+        na = batch["natoms"].to(dtype)
+        fw = batch["weight"]
+
+        de = out["Etot"] / na - batch["energy"] / na
+        se_e += float((fw * de ** 2).sum())
+        n_e += float(batch["energy_mask"].sum())
+
+        if store.has_forces:
+            df = out["forces"] - batch["forces"]
+            if tw_t is not None:
+                df = df * tw_t[batch["atom_types"]].unsqueeze(-1)
+            se_f += float((df ** 2).sum()) / 3.0
+            n_f += float(batch["force_mask"].sum())
+
+        if store.has_virial:
+            v_sys = torch.zeros(batch["num_structures"], 9, dtype=dtype,
+                                device=dev)
+            v_sys.index_add_(0, batch["struct_idx"], out["virial"])
+            dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
+                  / na.unsqueeze(-1))
+            se_v += float((fw.unsqueeze(-1) * dv ** 2).sum()) / 6.0
+            n_v += float(batch["virial_mask"].sum())
+
+        q_tot = torch.zeros(batch["num_structures"], dtype=dtype, device=dev)
+        q_tot.index_add_(0, batch["struct_idx"], out["q"])
+        dq = (q_tot - batch["charge"]) / na
+        se_q += float((dq ** 2).sum())
+        n_q += float(batch["num_structures"])
+        q_mag += float(out["q"].abs().sum())
+        n_atoms += int(batch["N"])
+
+    rmse_e = math.sqrt(se_e / max(n_e, 1))
+    rmse_f = math.sqrt(se_f / max(n_f, 1))
+    rmse_v = math.sqrt(se_v / max(n_v, 1))
+    rmse_q = math.sqrt(se_q / max(n_q, 1))
+    loss = (lambdas["lambda_e"] * rmse_e + lambdas["lambda_f"] * rmse_f
+            + lambdas["lambda_v"] * rmse_v + lambdas["lambda_q"] * rmse_q)
+    model.train(was_training)
+    return {"loss": loss, "rmse_e": rmse_e, "rmse_f": rmse_f,
+            "rmse_v": rmse_v, "rmse_q": rmse_q,
+            "q_mag": q_mag / max(n_atoms, 1)}
+
+
+def _fmt_metrics(m: Dict[str, float]) -> str:
+    return (f"loss {m['loss']:.5f}  E {m['rmse_e']:.5f} eV/atom  "
+            f"F {m['rmse_f']:.5f} eV/A  V {m['rmse_v']:.5f} eV/atom  "
+            f"Q {m['rmse_q']:.2e}  <|q|> {m['q_mag']:.3f}")
+
+
+# ---------------------------------------------------------------------------
+# Training entry point
+# ---------------------------------------------------------------------------
+def train_qnep(config_file: str = "nep.in",
+               data_file: str = "train.xyz",
+               valid_file: Optional[str] = None,
+               valid_ratio: Optional[float] = None,
+               output_dir: str = "output",
+               device: Optional[str] = None,
+               run_seed: Optional[int] = None,
+               restart: bool = False,
+               finetune_from: Optional[str] = None,
+               neighbor_mode: str = "compact",
+               dtype: str = "float32",
+               backend: str = "auto",
+               checkpoint_interval: int = 25,
+               time_budget: Optional[float] = None,
+               energy_key: str = "energy",
+               export_legacy: Optional[bool] = None,
+               accelerator: str = "auto",
+               **overrides) -> dict:
+    """Train a qNEP2 or qNEP3 potential with TorchNEP.
+
+    Parameters
+    ----------
+    config_file : ``nep.in`` with TorchNEP's keywords plus ``model qnep3``.
+        GPUMD spellings (``batch``/``generation``/``type_weight``) and the
+        two-stage block (``stage2 1``, ``start_stage2``, ``stage2_*``) are
+        accepted.
+    data_file : extended XYZ with ``Lattice=``, ``energy=``, ``virial=`` and
+        per-atom forces.  Charges are NOT needed — qNEP learns latent charges.
+    output_dir : receives ``nep_best.txt`` / ``nep_final.txt`` /
+        ``loss.out`` / ``prediction`` files / ``checkpoint.pt``.
+    restart : resume from ``<output_dir>/checkpoint.pt``.
+    finetune_from : initialise weights from a qNEP ``nep.txt``.
+    time_budget : wall-clock seconds (e.g. 3600).  After the first epoch the
+        epoch count is clamped so the run finishes inside the budget.
+    export_legacy : also write ``nep4_charge2`` copies (``*_legacy.txt``) for
+        ``gpumd-wpe``.  Defaults to True for ``model qnep2`` runs, which is
+        the only charge model WPE can read; ``qnep3`` (the extra self-energy
+        term changes every energy) is never exported this way.
+
+    accelerator : "auto" selects cached training on one NVIDIA GPU with
+        compact neighbors, FP32 and the optional CUDA bindings (fast extra).
+        "eager" always streams batches. "cuda" requires the cached path.
+        Geometry memory includes 40 * sum(natoms**2) bytes for electrostatics
+        plus pair tables and batch workspace. The cache is rebuilt from the
+        input at startup. Atomic sums may cause FP32 roundoff differences.
+
+    Returns the final metrics dict (also written to ``metrics.json``).
+    ``training_seconds`` includes validation and model writes inside the
+    loop. ``wall_seconds`` also includes setup and the final predictions.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    t_start = time.time()
+
+    # ---- config ----------------------------------------------------------
+    cfg = parse_qnep_in(config_file)
+    cfg.update({k: v for k, v in overrides.items() if v is not None})
+    if time_budget is not None:
+        cfg["time_budget"] = float(time_budget)
+
+    # Keep the *input* file next to the outputs.  ``config_used.json`` holds
+    # the parsed dict, but it is not the file you hand to the trainer, and
+    # reconstructing one from it is lossy (comments, ordering, ``--seed`` etc.
+    # live outside it).  A run directory without its nep.in cannot be repeated.
+    if os.path.abspath(config_file) != os.path.abspath(
+            os.path.join(output_dir, "nep.in")):
+        try:
+            import shutil
+            shutil.copyfile(config_file, os.path.join(output_dir, "nep.in"))
+        except OSError:
+            pass
+
+    _log("qNEP trainer (TorchNEP backend)")
+    _log("=" * 78)
+    _log(f"config : {config_file}")
+    _log(f"model  : {describe(cfg)}")
+    if cfg.get("_ignored"):
+        _log(f"         ignoring GPUMD-only keywords: "
+             f"{', '.join(cfg['_ignored'])}")
+    _log(f"data   : {data_file}")
+
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if accelerator not in ("auto", "eager", "cuda"):
+        raise ValueError(f"Unknown accelerator: {accelerator}")
+    if accelerator == "cuda" and dev.type != "cuda":
+        raise ValueError("--accelerator cuda requires an NVIDIA GPU")
+    dt = torch.float64 if dtype == "float64" else torch.float32
+    # gpumd-wpe reads only the legacy qnep2 layout, so a qnep2 run is almost
+    # always destined for it; qnep3 has no exact legacy form (self-energy).
+    if export_legacy is None:
+        export_legacy = cfg.get("charge_mode") == 2
+    if export_legacy and cfg.get("charge_mode") != 2:
+        raise ValueError(
+            "export_legacy needs model qnep2: the legacy layout has no "
+            "self-energy term, so a qnep3 model would not mean the same "
+            "thing to gpumd-wpe")
+    if run_seed is None:
+        run_seed = int(np.random.default_rng().integers(1, 2 ** 31 - 1))
+    torch.manual_seed(run_seed)
+    np.random.seed(run_seed % (2 ** 32 - 1))
+    _log(f"device : {dev}  seed {run_seed}  precision {dtype}")
+
+    # ---- data ------------------------------------------------------------
+    frames = read_qnep_xyz(data_file, energy_key=energy_key)
+    n_frames, n_atoms = len(frames), sum(f["natoms"] for f in frames)
+    _log(f"         {n_frames} frames, {n_atoms} atoms")
+
+    if valid_file is not None:
+        train_frames = frames
+        val_frames = read_qnep_xyz(valid_file, energy_key=energy_key)
+        _log(f"valid  : {len(val_frames)} frames from {valid_file}")
+    else:
+        keep, held = _split_indices(n_frames, valid_ratio, run_seed)
+        train_frames = [frames[i] for i in keep]
+        val_frames = [frames[i] for i in held] if held else None
+        if val_frames:
+            _log(f"valid  : {len(val_frames)} held-out frames "
+                 f"({len(val_frames) / n_frames:.0%} of the input)")
+    n_train = len(train_frames)
+    del frames
+
+    # ---- energy reference -------------------------------------------------
+    # GPUMD stores a per-element reference (``energy_reference``) and the net
+    # learns the residual.  The LEGACY format that gpumd-wpe reads has no such
+    # field, so a model bound for WPE must keep it at zero and let the single
+    # global bias ``b1`` carry the whole offset.
+    #   energy_reference auto|zero      (default auto)
+    er_mode = str(cfg.get("energy_reference_mode", "auto")).lower()
+    if er_mode == "zero":
+        ref = np.zeros(len(cfg["type_names"]))
+        _log("energy_reference: forced to 0 (WPE/legacy-compatible); the "
+             "global b1 absorbs the offset")
+    elif er_mode == "auto":
+        ref = compute_energy_reference(train_frames + (val_frames or []),
+                                       cfg["type_names"])
+        _log("energy_reference (eV/atom): " + "  ".join(
+            f"{t}={v:+.4f}" for t, v in zip(cfg["type_names"], ref)))
+    else:
+        ref = np.asarray([float(x) for x in er_mode.split(",")])
+        if ref.size != len(cfg["type_names"]):
+            raise ValueError(
+                f"energy_reference takes {len(cfg['type_names'])} values, "
+                f"got {ref.size}")
+        _log("energy_reference (from nep.in): " + "  ".join(
+            f"{t}={v:+.4f}" for t, v in zip(cfg["type_names"], ref)))
+
+    if export_legacy and np.any(np.abs(ref) > 1e-8):
+        raise ValueError(
+            "export_legacy needs a zero energy_reference — the legacy file "
+            "has no field for a per-element offset and would silently change "
+            "every energy.  Put 'energy_reference 0' in nep.in (or drop "
+            "--export-legacy).")
+
+    t0 = time.time()
+    structs = training_structures(train_frames, cfg, neighbor_mode)
+    structs_val = training_structures(val_frames, cfg, neighbor_mode) if val_frames else None
+    _log(f"neighbor lists ({neighbor_mode}): {_timed(t0)}")
+    max_nn_r, max_nn_a = compute_max_neighbors(structs)
+    if structs_val:
+        vr, va = compute_max_neighbors(structs_val)
+        max_nn_r, max_nn_a = max(max_nn_r, vr), max(max_nn_a, va)
+
+    store = QNEPDataStore(structs, dev, dt, cfg, neighbor_mode=neighbor_mode)
+    store_val = (QNEPDataStore(structs_val, dev, dt, cfg,
+                               neighbor_mode=neighbor_mode) if structs_val else None)
+    _log(f"           {store.max_nk} k-vectors/cell, "
+         f"{len(store.ktab_cache.tables)} distinct cells")
+
+    # ---- model -----------------------------------------------------------
+    ckpt_path = os.path.join(output_dir, "checkpoint.pt")
+    resumed = restart and os.path.exists(ckpt_path)
+    ck = (torch.load(ckpt_path, map_location="cpu", weights_only=False)
+          if resumed else None)
+
+    model = QNEPModel(cfg).to(dev).to(dt)
+    with torch.no_grad():
+        model.energy_reference.copy_(torch.tensor(ref, dtype=dt, device=dev))
+    start_epoch = 0
+    if resumed:
+        model.load_state_dict(ck["model"])
+        start_epoch = int(ck.get("epoch", 0))
+        run_seed = ck.get("run_seed", run_seed)
+        _log(f"resume : {ckpt_path} (epoch {start_epoch})")
+    elif finetune_from:
+        from .model import load_qnep_txt
+        model.load_state_dict(load_qnep_txt(finetune_from).state_dict(),
+                              strict=False)
+        _log(f"finetune from {finetune_from}")
+
+    # GPUMD-consistent initialisation (Fan's recommendation).  This does two
+    # coupled things, and they must be done together:
+    #   * every network / descriptor coefficient is drawn uniform(-1, 1) —
+    #     the SNES ``mu`` init GPUMD starts from;
+    #   * q_scaler is computed with c = 1, i.e. BEFORE those large
+    #     coefficients shape the descriptors, exactly like GPUMD's gen-0.
+    # Doing only one of the two leaves the descriptors and the scaler
+    # inconsistent, which is what "the normalisation looks nothing like
+    # GPUMD's" refers to.
+    # NOTE: the uniform re-init overrides ``charge_init``; with qNEP that is
+    # intentional here — GPUMD's own charge head also starts at O(1) and it
+    # breaks the q=0 symmetry by re-running with flip_charge instead.
+    use_gpumd_q_scaler = bool(cfg.get("use_gpumd_qscaler", False))
+    if use_gpumd_q_scaler and not (resumed or finetune_from):
+        from torchnep.model import gpumd_init_parameters
+        gpumd_init_parameters(model)
+        # gpumd_init_parameters only knows NEPModel's (T,) w1; a qNEP net has
+        # a (2, T) output — energy in row 0, charge in row 1 — so it is
+        # re-drawn here to keep the qNEP layout consistent.
+        for net in model.fitting_nets:
+            nn.init.uniform_(net.w1, -1.0, 1.0)
+        _log("         use_gpumd_qscaler: weights re-init uniform(-1,1), "
+             "q_scaler uses c=1")
+    _log(f"         dim={model.dim}, "
+         f"{sum(p.numel() for p in model.parameters() if p.requires_grad)} "
+         f"trainable params, arch params={model.num_qnep_parameters()}")
+
+    s1, s2 = _stage_overrides(cfg)
+    batch_s1 = min(s1["batch"], n_train)
+    batch_s2 = min(s2["batch"], n_train)
+    compilation = None
+    if accelerator == "cuda" or (accelerator == "auto" and dev.type == "cuda" and backend == "auto"):
+        from .fast import precompile, prepare, StepGraph, ValidationGraph, evaluate
+        try:
+            compilation = precompile(model, store, store_val, max(batch_s1, batch_s2))
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            if accelerator == "cuda":
+                raise
+            _log(f"Using streaming training ({exc})")
+
+    backend = backend if backend != "auto" else (
+        "mulsum" if dev.type == "cuda" else "loop")
+
+    # NOTE: torch.compile is deliberately NOT used here.  Measured on this
+    # shape it is a loss either way: compiling the two hot TorchNEP ops makes a
+    # 40-epoch run 2m38s instead of 1m10s (recompiles per batch ``N``), and
+    # compiling the whole forward is worse still because the Ewald reads
+    # per-structure sizes with ``int(tensor)``, which becomes a value guard.
+    # See bench/RESULTS.md before re-attempting it.
+    # ---- q_scaler (GPUMD's 1/(max-min) descriptor normalisation) ---------
+    if resumed and "q_scaler" in ck:
+        with torch.no_grad():
+            model.q_scaler.copy_(ck["q_scaler"].to(dev, dt))
+    else:
+        t0 = time.time()
+        q_min, q_max = compute_q_scaler(model, store, batch_size=64,
+                                        backend=backend,
+                                        gpumd_init=use_gpumd_q_scaler)
+        with torch.no_grad():
+            model.q_scaler.copy_(1.0 / (q_max - q_min).clamp(min=1e-10))
+        _log(f"q_scaler: {_timed(t0)}  range "
+             f"[{float(model.q_scaler.min()):.2e}, "
+             f"{float(model.q_scaler.max()):.2e}]")
+
+    # ---- optimiser -------------------------------------------------------
+    skip = ("b1", "sqrt_epsilon_inf")
+    named = [(n, p) for n, p in model.named_parameters()
+             if p.requires_grad and not n.endswith(skip)]
+    optim = _make_optimizer(named, s1["lr"], s1["weight_decay"])
+    if resumed and "optimizer" in ck:
+        optim.load_state_dict(ck["optimizer"])
+
+    epochs = int(cfg["num_epochs"])
+    if "_generation" in cfg and "epoch" not in cfg["_explicit"]:
+        # GPUMD-style "generation N": one SNES generation is one parameter
+        # update, which is exactly one optimiser step here.  Translate the
+        # requested number of *steps* into epochs.
+        steps_per_epoch = max(1, math.ceil(n_train / batch_s1))
+        epochs = max(1, math.ceil(int(cfg["_generation"]) / steps_per_epoch))
+        _log(f"epochs : {epochs} "
+             f"({int(cfg['_generation'])} generation = "
+             f"{int(cfg['_generation'])} optimiser steps at "
+             f"{steps_per_epoch} step/epoch)")
+    stage2 = bool(cfg.get("stage2"))
+    start2 = int(cfg.get("start_stage2") or int(0.5 * epochs)) if stage2 else epochs
+    stop_lr = float(cfg.get("stop_lr", 1e-6))
+    patience = int(cfg.get("scheduler_patience", 15))
+    factor = float(cfg.get("scheduler_factor", 0.7))
+    max_gn = float(cfg.get("max_grad_norm", 10.0))
+    lambda_q = float(cfg.get("lambda_q", 0.1))
+    interval = max(1, int(cfg.get("output_interval", 1)))
+
+    # ``loss.out`` uses the 6-column layout that plt_train.py labels
+    # "torchnep":  epoch, loss, rmse_e, rmse_f, rmse_v[, rmse_q].
+    # The full GPUMD 14-column table (with L1/L2 and the *_test block) goes to
+    # ``loss_gpumd.out`` for the GPUMD-era plotting scripts.
+    loss_path = os.path.join(output_dir, "loss.out")
+    loss_gpumd_path = os.path.join(output_dir, "loss_gpumd.out")
+    if not resumed:
+        with open(loss_path, "w") as f:
+            f.write("# epoch loss rmse_e rmse_f rmse_v rmse_q\n")
+        with open(loss_gpumd_path, "w") as f:
+            f.write("# format_version 1\n")
+            f.write("# columns generation total L1 L2 rmse_energy_train "
+                    "rmse_force_train rmse_virial_train rmse_charge_train "
+                    "rmse_bec_train rmse_energy_test rmse_force_test "
+                    "rmse_virial_test rmse_charge_test rmse_bec_test\n")
+
+    best, best_epoch, bad = float("inf"), -1, 0
+    stage, batch_size = 1, batch_s1
+    lambdas = dict(s1, lambda_q=lambda_q)
+    history: List[dict] = []
+    budget = cfg.get("time_budget")
+
+    # Energy offset: solve b1 exactly on the training set before the first
+    # step, so the network never sees a huge constant energy residual.
+    if not resumed:
+        b1_fit = _solve_b1(model, store, batch_size=max(batch_s1, 16),
+                           n=min(len(store.natoms), 64))
+        with torch.no_grad():
+            model.b1.add_(b1_fit)
+        _log(f"b1     : initial energy offset {model.b1.item():+.6f} eV/atom")
+
+    _log("-" * 78)
+    _log(f"stage 1: {start2} epochs | lr {s1['lr']:g} | batch {batch_s1} | "
+         f"lambda_e {s1['lambda_e']:g} lambda_f {s1['lambda_f']:g} "
+         f"lambda_v {s1['lambda_v']:g}")
+    if stage2:
+        _log(f"stage 2: epochs {start2}-{epochs} | lr {s2['lr']:g} | "
+             f"batch {batch_s2} | lambda_e {s2['lambda_e']:g} "
+             f"lambda_f {s2['lambda_f']:g} lambda_v {s2['lambda_v']:g}")
+    if budget:
+        _log(f"time budget: {budget / 60:.0f} min "
+             f"(epoch count is clamped after the first epoch)")
+    _log("-" * 78)
+
+    # Validate every ``valid_interval`` epochs.  A pass over the held-out set
+    # costs ~12% of an epoch at 46/409 frames, and the best checkpoint only
+    # needs to be resolved to that granularity, so ``valid_interval 5`` buys
+    # ~10% wall time for a slightly coarser best-epoch.  The loss.out "test"
+    # columns then repeat the last measured values (the epoch column says
+    # which ones are real).
+    valid_interval = max(1, int(cfg.get("valid_interval", 1)))
+    last_val: Optional[Dict[str, float]] = None
+    if valid_interval > 1:
+        _log(f"validation: every {valid_interval} epochs")
+
+    tw = cfg.get("type_weight")
+    tw_t = torch.tensor(tw, dtype=dt, device=dev) if tw else None
+
+    cache = val_cache = graph = validate = None
+    if compilation is not None:
+        t0 = time.perf_counter()
+        try:
+            compilation.result()
+            with torch.cuda.device(dev):
+                cache, val_cache = prepare(model, store, store_val, max(batch_s1, batch_s2))
+                graph = StepGraph(cache, batch_size, lambdas, tw_t, max_gn, optim=optim)
+                if val_cache is not None and epochs - start_epoch > valid_interval:
+                    validate = ValidationGraph(val_cache, batch_size, lambdas, tw_t)
+            _log(f"cached CUDA training ready in {time.perf_counter()-t0:.2f} s")
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            if accelerator == "cuda":
+                raise
+            _log(f"Using streaming training ({exc})")
+            model.zero_grad(set_to_none=True)
+            cache = val_cache = graph = validate = None
+
+    # Serialize exports but overlap disk I/O with the next training step.
+    # Bound the queue to one model per name (best and stage transition).
+    writer = ThreadPoolExecutor(max_workers=1) if graph is not None else None
+    pending = {}
+    snapshots = {}
+    if writer is not None:
+        # Buffers (scaler, energy references and geometry constants) never
+        # change during training. Copy them once, then transfer just one
+        # flat parameter tensor at each improvement.
+        export_model = copy.deepcopy(model).cpu()
+
+    def write_snapshot(weights, args):
+        torch.nn.utils.vector_to_parameters(weights, export_model.parameters())
+        _save_model(export_model, *args)
+
+    def flush_snapshots():
+        for name, (weights, args) in snapshots.items():
+            if name in pending:
+                pending[name].result()
+            pending[name] = writer.submit(write_snapshot, weights, args)
+        snapshots.clear()
+
+    @torch.no_grad()
+    def save_snapshot(name):
+        args = (output_dir, max_nn_r, max_nn_a, name, export_legacy)
+        if writer is None:
+            _save_model(model, *args)
+        else:
+            snapshots[name] = (torch.nn.utils.parameters_to_vector(model.parameters()).cpu(), args)
+
+    training_start = time.perf_counter()
+    for epoch in range(start_epoch, epochs):
+        if stage2 and epoch == start2 and stage == 1:
+            stage, batch_size = 2, batch_s2
+            lambdas = dict(s2, lambda_q=lambda_q)
+            optim = _make_optimizer(named, s2["lr"], s2["weight_decay"])
+            _log(f"[epoch {epoch}] >>> stage 2: lr {s2['lr']:g}, "
+                 f"batch {batch_s2}, lambda_e {s2['lambda_e']:g}, "
+                 f"lambda_f {s2['lambda_f']:g}")
+            save_snapshot("nep_stage1.txt")
+            if cache is not None:
+                # The second graph can require substantially more workspace.
+                # Release the previous graph before capturing the new shape.
+                graph = None
+                bias_grad = model.b1.grad
+                try:
+                    graph = StepGraph(cache, batch_size, lambdas, tw_t, max_gn, warmup=False, optim=optim)
+                except RuntimeError as exc:
+                    if accelerator == "cuda":
+                        raise
+                    _log(f"Using streaming training for stage 2 ({exc})")
+                    model.zero_grad(set_to_none=True)
+                    model.b1.grad = bias_grad
+                    cache = val_cache = validate = None
+
+        t_epoch = time.time()
+        rng = np.random.default_rng(run_seed + epoch)
+        order = rng.permutation(n_train)
+        chunks = [order[i:i + batch_size]
+                  for i in range(0, len(order), batch_size)]
+
+        n_steps = len(chunks)
+        nat_batch = int(store._nat.sum())
+        if graph is not None:
+            t_step0 = time.perf_counter()
+            acc, bad_steps = graph.epoch(chunks, optim, flush_snapshots)
+            t_steps = time.perf_counter() - t_step0
+        else:
+            flush_snapshots()
+            acc, bad_steps, t_steps = _streaming_epoch(
+                model, store, chunks, optim, backend, lambdas, tw_t, max_gn)
+
+        if bad_steps:
+            _log(f"[epoch {epoch + 1}] skipped {bad_steps} step(s) with "
+                 f"non-finite gradients")
+        # One synchronisation for the whole epoch.
+        with torch.no_grad():
+            sums = dict(zip(acc, torch.stack(list(acc.values())).tolist()))
+            model.b1.add_(sums["b1_num"] / max(sums["b1_den"], 1e-30))
+
+        rmse_e = math.sqrt(sums["E"] / max(sums["nE"], 1))
+        rmse_f = math.sqrt(sums["F"] / max(sums["nF"], 1))
+        rmse_v = math.sqrt(sums["V"] / max(sums["nV"], 1))
+        rmse_q = math.sqrt(sums["Q"] / max(sums["nQ"], 1))
+        train_loss = (lambdas["lambda_e"] * rmse_e + lambdas["lambda_f"] * rmse_f
+                      + lambdas["lambda_v"] * rmse_v + lambda_q * rmse_q)
+        q_mag = sums["qmag"] / max(nat_batch, 1)
+
+        do_val = (store_val is not None
+                  and (epoch + 1) % valid_interval == 0)
+        val = None
+        if do_val:
+            if validate is not None:
+                val = validate(lambdas)
+            elif val_cache is not None:
+                val = evaluate(val_cache, batch_size, lambdas, tw_t)
+            else:
+                val = _evaluate(model, store_val, batch_size,
+                                list(range(len(store_val.natoms))), cfg, lambdas,
+                                backend=backend)
+            last_val = val
+        # best-checkpoint monitor: validation loss when we validated, else the
+        # previous validated value (on an unvalidated epoch there is nothing
+        # new to compare, so ``bad`` is not advanced either).
+        monitor = (val["loss"] if val else
+                   (last_val["loss"] if last_val else train_loss))
+
+        l1, l2 = _regularizers(model, lambdas["weight_decay"])
+        shown = val or last_val or {"rmse_e": 0.0, "rmse_f": 0.0,
+                                    "rmse_v": 0.0, "rmse_q": 0.0}
+        test = shown
+        with open(loss_path, "a") as f:
+            f.write(f"{epoch + 1:7d} {train_loss:12.6f} {rmse_e:11.6f} "
+                    f"{rmse_f:11.6f} {rmse_v:11.6f} {rmse_q:11.6f}\n")
+        with open(loss_gpumd_path, "a") as f:
+            f.write(f"{epoch + 1:7d} {train_loss:11.6f} {l1:9.3e} {l2:9.3e} "
+                    f"{rmse_e:10.6f} {rmse_f:10.6f} {rmse_v:10.6f} "
+                    f"{rmse_q * n_train:10.6f} {0.0:10.6f} "
+                    f"{test['rmse_e']:10.6f} {test['rmse_f']:10.6f} "
+                    f"{test['rmse_v']:10.6f} "
+                    f"{((shown.get('rmse_q') or 0.0) * len(store_val.natoms) if store_val is not None else 0.0):10.6f} "
+                    f"{0.0:10.6f}\n")
+
+        if val is not None:
+            if monitor < best:
+                best, best_epoch, bad = monitor, epoch + 1, 0
+                save_snapshot("nep_best.txt")
+            else:
+                # patience is expressed in epochs, so one non-improving
+                # *validated* epoch counts as ``valid_interval`` epochs
+                bad += valid_interval
+
+        if (epoch + 1) % interval == 0:
+            cur = {"loss": train_loss, "rmse_e": rmse_e, "rmse_f": rmse_f,
+                   "rmse_v": rmse_v, "rmse_q": rmse_q, "q_mag": q_mag}
+            ms_step = (t_steps / max(n_steps, 1)) * 1e3
+            _log(f"epoch {epoch + 1:6d} | s{stage} | {_fmt_metrics(cur)} | "
+                 f"{_timed(t_epoch)} | {ms_step:.0f} ms/step")
+            if val is not None:
+                _log(f"{'':18s}| val | {_fmt_metrics(val)}")
+        history.append(dict(epoch=epoch + 1, stage=stage, loss=train_loss,
+                            step_ms=t_steps*1000/max(n_steps, 1),
+                            epoch_seconds=time.time()-t_epoch,
+                            rmse_e=rmse_e, rmse_f=rmse_f, rmse_v=rmse_v,
+                            rmse_q=rmse_q,
+                            val_loss=(val["loss"] if val else None)))
+
+        if (epoch + 1) % max(1, checkpoint_interval) == 0:
+            _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed)
+
+        # ---- LR plateau schedule ----
+        if patience > 0 and bad >= patience:
+            for g in optim.param_groups:
+                new_lr = max(g["lr"] * factor, stop_lr)
+                if new_lr < g["lr"]:
+                    _log(f"[epoch {epoch + 1}] LR -> {new_lr:.3e}")
+                g["lr"] = new_lr
+            bad = 0
+
+        if cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]):
+            _log(f"[epoch {epoch + 1}] early stop after "
+                 f"{epoch + 1 - best_epoch} epochs without improvement")
+            epochs = epoch + 1
+            break
+
+        # ---- wall-clock budget ----
+        if budget:
+            spent = time.time() - t_start
+            per_epoch = (time.time() - t_epoch) or 1e-9
+            left = budget - spent
+            if left <= 1.5 * per_epoch and epoch + 1 < epochs:
+                allowed = epoch + 1 + max(0, int(left / per_epoch))
+                # Scale the stage boundary with the horizon, otherwise a
+                # budget-clamped run never reaches stage 2 (its 250th epoch
+                # would fall beyond the time we have).
+                if stage2 and stage == 1 and 0 < start2 < epochs:
+                    new_start2 = max(epoch + 1,
+                                     min(allowed, round(allowed * start2 / epochs)))
+                    _log(f"[epoch {epoch + 1}] time budget: stage-2 boundary "
+                         f"{start2} -> {new_start2}")
+                    start2 = new_start2
+                _log(f"[epoch {epoch + 1}] time budget: {left / 60:.1f} min "
+                     f"left, {per_epoch:.1f} s/epoch -> stopping at "
+                     f"epoch {allowed} (was {epochs})")
+                epochs = max(epoch + 1, allowed)
+
+    if writer is not None:
+        flush_snapshots()
+        writer.shutdown(wait=True)
+        for result in pending.values():
+            result.result()
+    training_seconds = time.perf_counter() - training_start
+    accelerator_used = "cuda" if graph is not None else "eager"
+    del graph, validate
+    # ---- finish ----------------------------------------------------------
+    _save_model(model, output_dir, max_nn_r, max_nn_a, "nep_final.txt",
+                export_legacy)
+    _save_checkpoint(ckpt_path, model, optim, epochs, run_seed)
+    from .predict import write_parity_files
+
+    def finish(split, dataset, geometry):
+        outputs = None
+        if geometry is None:
+            result = _evaluate(model, dataset, batch_size, list(range(dataset.n)),
+                               cfg, lambdas, backend=backend)
+        else:
+            outputs = []
+            result = evaluate(geometry, batch_size, lambdas, tw_t, outputs=outputs)
+        write_parity_files(model, dataset, output_dir, split, lambdas,
+                           cached_outputs=outputs)
+        return result
+
+    final = finish("train", store, cache)
+    final_val = finish("test", store_val, val_cache) if store_val is not None else None
+
+    metrics = dict(final, best_monitor=best, best_epoch=best_epoch,
+                   accelerator=accelerator_used, training_seconds=training_seconds,
+                   epochs_run=epochs, stage2=stage2, n_frames=n_frames,
+                   n_atoms=n_atoms, run_seed=run_seed,
+                   wall_seconds=round(time.time() - t_start, 1))
+    if final_val is not None:
+        metrics.update({f"valid_{k}": v for k, v in final_val.items()})
+    for name, obj in (("metrics.json", metrics), ("history.json", history),
+                      ("config_used.json",
+                       {k: v for k, v in cfg.items() if k != "_explicit"})):
+        with open(os.path.join(output_dir, name), "w") as f:
+            json.dump(obj, f, indent=2, default=str)
+
+    _log("=" * 78)
+    _log(f"done in {_timed(t_start)} | best {best:.6f} @ epoch {best_epoch}")
+    _log(f"train: {_fmt_metrics(final)}")
+    if final_val is not None:
+        _log(f"valid: {_fmt_metrics(final_val)}")
+    _log(f"model: {os.path.join(output_dir, 'nep_best.txt')}")
+    return metrics
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def _solve_b1(model, store, batch_size: int = 16, n: int = 64) -> float:
+    """Weighted mean per-atom energy residual with the current weights.
+
+    ``Etot`` contains ``-b1`` per atom, so adding this value makes the
+    training set's energy residual zero-mean — the same optimum GPUMD reaches
+    by treating ``b1`` as the energy offset (``gpu_get_energy_shift``).
+    """
+    num = den = 0.0
+    for start in range(0, min(n, len(store.natoms)), batch_size):
+        idx = list(range(start, min(start + batch_size, len(store.natoms))))
+        batch = store.collate(idx)
+        out = model.compute_properties_qnep(
+            batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
+            batch["batch_koff"], need_forces=False, need_virial=False,
+            backend="auto")
+        na = batch["natoms"].to(store.dtype)
+        emf = batch["energy_mask"].to(store.dtype)
+        fw = batch["weight"]
+        de = (out["Etot"] / na - batch["energy"] / na) * emf
+        num += float((fw * de).sum())
+        den += float((fw * emf).sum())
+    return num / max(den, 1e-30)
+
+
+def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn):
+    """Eager PyTorch path, also used when GPU geometry caching is unavailable."""
+    dt, dev = store.dtype, store.device
+    lambda_q = lambdas["lambda_q"]
+    # Device scalars: every float(tensor) is a full synchronisation, and
+    # there is one per loss term per batch — that alone pinned the GPU at
+    # ~60% utilisation.  Accumulate on the device and read once per epoch.
+    zero = torch.zeros((), dtype=dt, device=dev)
+    acc = {k: zero.clone() for k in ("E", "F", "V", "Q", "nE", "nF",
+                                     "nV", "nQ", "qmag", "b1_num",
+                                     "b1_den")}
+    bad_steps = 0
+    t_steps = 0.0
+    # Prefetch: the CPU half of each collate (gather + pin + k-table
+    # assembly) runs one batch ahead in a background thread, overlapping
+    # with the GPU compute of the previous batch.  Collating inline cost
+    # ~30% of the step wall time.
+    for batch in iter_collated(store, [ci.tolist() for ci in chunks]):
+        t_step0 = time.time()
+        fw = batch["weight"]
+        na = batch["natoms"].to(dt)
+
+        out = model.compute_properties_qnep(
+            batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
+            batch["batch_koff"], need_forces=store.has_forces,
+            need_virial=store.has_virial, backend=backend)
+
+        loss = torch.zeros((), dtype=dt, device=dev)
+        # ``batch["has_*"]`` are python bools computed from exactly these
+        # masks in the collate, so guarding on them avoids three
+        # ``mask.any()`` device synchronisations per step (each one drains
+        # the pipeline and cost ~25 ms/step in total here).
+        if batch["has_e"]:
+            emf = batch["energy_mask"].to(dt)
+            de = (out["Etot"] / na - batch["energy"] / na) * emf
+            se = (fw * de ** 2).sum()
+            ne = emf.sum()
+            loss = loss + lambdas["lambda_e"] * (se / ne)
+            acc["E"] = acc["E"] + se.detach()
+            acc["nE"] = acc["nE"] + ne.detach()
+        if store.has_forces and batch["has_f"]:
+            fmf = batch["force_mask"].to(dt)
+            df = out["forces"] - batch["forces"]
+            if tw_t is not None:
+                df = df * tw_t[batch["atom_types"]].unsqueeze(-1)
+            sf = (fw[batch["struct_idx"]].unsqueeze(-1)
+                  * fmf.unsqueeze(-1) * df ** 2).sum()
+            nf = fmf.sum()
+            loss = loss + lambdas["lambda_f"] * (sf / (3.0 * nf))
+            acc["F"] = acc["F"] + (sf / 3.0).detach()
+            acc["nF"] = acc["nF"] + nf.detach()
+        if store.has_virial and batch["has_v"]:
+            vmf = batch["virial_mask"].to(dt)
+            v_sys = torch.zeros(batch["num_structures"], 9, dtype=dt,
+                                device=dev)
+            v_sys.index_add_(0, batch["struct_idx"], out["virial"])
+            dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
+                  / na.unsqueeze(-1)) * vmf.unsqueeze(-1)
+            sv = (fw.unsqueeze(-1) * dv ** 2).sum() / 6.0
+            nv = vmf.sum()
+            loss = loss + lambdas["lambda_v"] * (sv / (6.0 * nv))
+            acc["V"] = acc["V"] + (sv / 6.0).detach()
+            acc["nV"] = acc["nV"] + nv.detach()
+        q_tot = torch.zeros(batch["num_structures"], dtype=dt, device=dev)
+        q_tot.index_add_(0, batch["struct_idx"], out["q"])
+        dq = (q_tot - batch["charge"]) / na
+        sq = (dq ** 2).sum()
+        loss = loss + lambda_q * (sq / batch["num_structures"])
+        acc["Q"] = acc["Q"] + sq.detach()
+        acc["nQ"] = acc["nQ"] + torch.as_tensor(
+            batch["num_structures"], dtype=dt, device=dev)
+
+        optim.zero_grad(set_to_none=True)
+        loss.backward()
+        params = named_params(model)
+        if max_gn > 0:
+            gn = torch.nn.utils.clip_grad_norm_(params, max_gn)
+        else:
+            gn = torch.sqrt(sum((p.grad.norm() ** 2
+                                 for p in params if p.grad is not None),
+                                start=torch.zeros((), device=dev)))
+        # Non-finite guard: a single bad batch (a structure with an
+        # unlucky neighbour list) can put NaNs into the weights and the
+        # run never recovers.  Skip the step instead — same policy as
+        # torchnep's own trainer.
+        if torch.isfinite(gn):
+            optim.step()
+        else:
+            bad_steps += 1
+
+        # Shared energy bias: GPUMD fits b1 as the energy offset
+        # (``report_error``: b1 += energy_shift).  Etot contains -b1, so
+        # b1 must INCREASE when the prediction is too high; accumulated
+        # here, applied once per epoch below.
+        if batch["has_e"]:
+            with torch.no_grad():
+                emf_b = batch["energy_mask"].to(dt)
+                de0 = (out["Etot"] / na - batch["energy"] / na)
+                acc["b1_num"] = acc["b1_num"] + (fw * de0 * emf_b).sum().detach()
+                acc["b1_den"] = acc["b1_den"] + (fw * emf_b).sum().detach()
+        acc["qmag"] = acc["qmag"] + out["q"].abs().sum().detach()
+        t_steps += time.time() - t_step0
+
+    return acc, bad_steps, t_steps
+
+
+def _regularizers(model, weight_decay: float):
+    """GPUMD's L1 / L2 columns of ``loss.out`` (per-parameter means)."""
+    if not weight_decay:
+        return 0.0, 0.0
+    parameters = [p.detach() for p in model.parameters() if p.requires_grad]
+    n = sum(p.numel() for p in parameters)
+    if n == 0:
+        return 0.0, 0.0
+    # Keep the original per-tensor reductions and transfer all sums once.
+    totals = torch.stack([x for p in parameters for x in (p.abs().sum(), p.square().sum())])
+    values = totals.tolist()
+    s1, s2 = sum(values[::2]), sum(values[1::2])
+    return weight_decay * s1 / n, weight_decay * (s2 / n) ** 0.5
+
+
+def named_params(model):
+    return [p for p in model.parameters() if p.requires_grad]
+
+
+def _make_optimizer(named, lr, weight_decay):
+    params = [p for _, p in named]
+    kwargs = dict(lr=lr, weight_decay=weight_decay)
+    if params and params[0].device.type == "cuda":
+        try:
+            return torch.optim.AdamW(params, fused=True, **kwargs)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return torch.optim.AdamW(params, **kwargs)
+
+
+def _save_model(model, out_dir, nn_r, nn_a, name, legacy=False):
+    def write(filename, save):
+        # Replace a completed file atomically. Truncating a previous best
+        # while it is still being flushed can stall the next training step.
+        path = os.path.join(out_dir, filename)
+        with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+            temp_path = os.path.join(tmp, filename)
+            save(temp_path, nn_r, nn_a)
+            os.replace(temp_path, path)
+
+    write(name, model.save_qnep_txt)
+    if legacy:
+        # gpumd-wpe only reads the old ``nep4_charge2`` layout.  Both engines
+        # then agree to the last digit (verified on a 320-atom frame); the
+        # conversion is exact as long as energy_reference is zero, which the
+        # trainer forces whenever it is asked for a WPE-bound run.
+        stem = name[:-4] if name.endswith(".txt") else name
+        write(stem + "_legacy.txt", model.save_qnep_legacy)
+
+
+def _save_checkpoint(path, model, optim, epoch, run_seed):
+    torch.save({"model": model.state_dict(),
+                "optimizer": optim.state_dict() if optim else None,
+                "epoch": epoch, "run_seed": run_seed,
+                "q_scaler": model.q_scaler.detach().cpu()}, path)

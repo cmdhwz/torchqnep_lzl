@@ -1,0 +1,1050 @@
+"""Fixed-geometry CUDA training for compact qNEP batches.
+
+The cache holds only functions of the input structures and fixed constants.
+The descriptor coefficients, both ANN outputs, and the charge response are
+differentiated afresh on each step. No state is added to model checkpoints.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+from torchnep import ops
+
+from .model import K_C_SP
+
+
+class _RadialGeometry:
+    def __init__(self, cache, store):
+        self.run = cache.run
+        self.a = cache.atoms
+        m = cache.model
+        self.nt = m.num_types
+        self.nr, self.kr = m.n_max_radial + 1, m.basis_size_radial + 1
+        self.capacity = max(1, int(store._nrad.max()))
+        self.offset = np.r_[0, store._nrad.cumsum()]
+        self.stride = int(self.offset[-1])
+        dev = cache.device
+        self.starts = torch.as_tensor(self.offset, dtype=torch.int32, device=dev)
+        self.pair = torch.empty(3, self.stride, device=dev, dtype=torch.int32)
+        self.geo = torch.empty(self.kr + 3, self.stride, device=dev, dtype=torch.float32)
+        self.rows = self.pair.new_zeros(store.n, self.a * self.nt + 1)
+        self.deriv = self.geo.new_empty(self.stride, self.kr)
+        self.basis = self.geo.new_zeros(store.n, self.a, self.nt, self.kr)
+
+    def fill(self, batch, start, end, atom_base):
+        i, j = batch["pair_i_rad"], batch["pair_j_rad"]
+        t = batch["atom_types"][j]
+        frame = batch["struct_idx"][i]
+        base = atom_base[frame]
+        rows = slice(self.offset[start], self.offset[end])
+        group = (frame * self.a + i - base) * self.nt + t
+        perm = group.argsort(stable=True)
+        self.pair[:, rows] = torch.stack((i - base, j - base, t))[:, perm]
+        deriv = (batch["fkp_rad"] * batch["d12inv_rad"][:, None])[perm]
+        self.deriv[rows] = deriv
+        self.geo[:, rows] = torch.cat((batch["rij_rad"][perm], deriv), 1).T
+        size = torch.bincount(group, minlength=(end - start) * self.a * self.nt)
+        self.rows[start:end, 1:] = size.view(end - start, -1).cumsum(1)
+        self.basis[start:end].view(-1, self.kr).index_add_(0, group, batch["fk_rad"])
+
+    def contract(self, ids, c, x, dynamic):
+        out = c.new_empty(len(ids) * self.a, self.nr)
+        self.run("radial", self.a * 16, len(ids), ids, self.loc, c, x, out, dynamic)
+        return out
+
+    def gradient(self, ids, c, x, y, dynamic):
+        dc = torch.zeros_like(c)
+        self.run(
+            "radial_dc",
+            128 * self.nt * self.nt,
+            len(ids),
+            ids,
+            self.members,
+            self.offsets,
+            x,
+            y.contiguous(),
+            dc,
+            dynamic,
+        )
+        return dc
+
+    def pair_op(self, ids, wc, f, v, db):
+        self.run(
+            "radial_pairs",
+            self.capacity,
+            len(ids),
+            ids,
+            self.starts,
+            self.pair,
+            self.geo,
+            self.stride,
+            wc,
+            f,
+            v,
+            db,
+            self.capacity,
+        )
+
+
+class _Radial(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, c, ids, r):
+        ctx.save_for_backward(c, ids)
+        ctx.rad = r
+        return r.contract(ids, c, r.basis, 0)
+
+    @staticmethod
+    def backward(ctx, grad):
+        c, ids = ctx.saved_tensors
+        r = ctx.rad
+        return r.gradient(ids, c, r.basis, grad, 0), None, None
+
+
+class _RadialForces(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, c, w, ids, r, virial):
+        w = w.contiguous()
+        wc = w.new_empty(len(w), r.nt * r.kr)
+        f = w.new_zeros(len(w), 3)
+        v = w.new_zeros(len(ids), 9) if virial else None
+        r.run("radial_weights", wc.numel() // len(ids), len(ids), ids, r.loc, c, w, wc)
+        r.pair_op(ids, wc, f, v, None)
+        ctx.save_for_backward(c, w, ids)
+        ctx.rad = r
+        return f, v
+
+    @staticmethod
+    def backward(ctx, df, dv):
+        c, w, ids = ctx.saved_tensors
+        r = ctx.rad
+        db = w.new_empty(len(w), r.nt * r.kr)
+        direction = w.new_empty(len(ids), r.capacity)
+        r.pair_op(ids, None, df.contiguous(), None if dv is None else dv.contiguous(), direction)
+        r.run(
+            "radial_direction",
+            r.a * r.nt * 16,
+            len(ids),
+            ids,
+            r.starts,
+            r.rows,
+            r.deriv,
+            direction,
+            db,
+            r.capacity,
+        )
+        return r.gradient(ids, c, db, w, 1), r.contract(ids, c, db, 1), None, None, None
+
+
+class _AngularGeometry:
+    def __init__(self, cache, store, channels, width, lm):
+        self.run = cache.run
+        self.atoms = cache.atoms
+        self.num_types = cache.model.num_types
+        self.channels, self.lm = channels, lm
+        counts = store._nang
+        self.capacity = max(1, int(counts.max()))
+        self.offset = np.r_[0, counts.cumsum()]
+        self.stride = int(self.offset[-1])
+        dev = store.device
+        self.starts = torch.as_tensor(self.offset, dtype=torch.int32, device=dev)
+        self.harmonics = torch.empty(self.stride, lm, device=dev, dtype=torch.float32)
+        self.rows = torch.zeros(store.n, cache.atoms + 1, device=dev, dtype=torch.int32)
+        self.order = torch.empty(self.stride, dtype=torch.int32, device=dev)
+        tile_count = self.capacity // 128 + cache.model.num_types**2
+        self.tiles = torch.zeros(store.n, tile_count, 2, dtype=torch.int32, device=dev)
+        self.pair = torch.empty(3, self.stride, device=dev, dtype=torch.int32)
+        columns = 2 * width + 7 + lm
+        self.geo = torch.empty(columns, self.stride, device=dev, dtype=torch.float32)
+
+    def fill(self, batch, start, end, atom_base, zbl=None):
+        def get(name):
+            return batch[name + "_ang"]
+
+        i, j = get("pair_i"), get("pair_j")
+        types = batch["atom_types"]
+        t = types[i] * self.num_types + types[j]
+        base = atom_base[batch["struct_idx"][i]]
+        rows = slice(self.offset[start], self.offset[end])
+        # Pack each type pair into blocks of at most 128 neighbors. Each
+        # block reduces its coefficient gradients in shared memory.
+        types2 = self.num_types**2
+        group = batch["struct_idx"][i] * types2 + t
+        perm = group.argsort(stable=True)
+        sizes = torch.bincount(group, minlength=(end - start) * types2).view(end - start, -1)
+        blocks = (sizes + 127) // 128
+        frame, typ = torch.where(blocks)
+        reps = blocks[frame, typ]
+        first = (sizes.cumsum(1) - sizes)[frame, typ]
+        offset = torch.arange(reps.sum(), device=i.device) - torch.repeat_interleave(
+            reps.cumsum(0) - reps, reps
+        )
+        slot = torch.repeat_interleave((blocks.cumsum(1) - blocks)[frame, typ], reps) + offset
+        self.tiles[start + torch.repeat_interleave(frame, reps), slot] = torch.stack(
+            (
+                torch.repeat_interleave(first, reps) + 128 * offset,
+                (torch.repeat_interleave(sizes[frame, typ], reps) - 128 * offset).clamp_max(128),
+            ),
+            1,
+        ).int()
+        self.pair[:, rows] = torch.stack((i - base, j - base, t))[:, perm]
+        rij, inv = get("rij"), get("d12inv")
+        cols = [get("fk"), get("fkp"), rij, inv[:, None]]
+        cols.extend([batch["blm"], zbl])
+        slot = batch["struct_idx"][i] * self.atoms + i - base
+        count = torch.bincount(slot, minlength=(end - start) * self.atoms)
+        self.rows[start:end, 1:] = count.view(end - start, -1).cumsum(1)
+        # sum_ang walks neighbors in center-atom order. Cache a second
+        # layout for coalesced harmonic loads and map back to pair
+        # order for the trainable radial factors g and g-prime.
+        by_atom = i.argsort(stable=True)
+        self.harmonics[rows] = batch["blm"][by_atom]
+        frame_start = self.starts[batch["struct_idx"][i] + start] - self.offset[start]
+        self.order[rows] = perm.argsort()[by_atom] - frame_start[by_atom]
+        self.geo[:, rows] = torch.cat(cols, 1)[perm].T
+
+    def aggregate(self, ids, g, direction, result):
+        self.run(
+            "sum_ang",
+            self.atoms * 32,
+            len(ids),
+            ids,
+            self.starts,
+            self.rows,
+            self.order,
+            self.harmonics,
+            g,
+            direction,
+            result,
+            self.capacity,
+        )
+
+    def launch(self, name, ids, *args):
+        self.run(
+            name + "_ang",
+            self.capacity,
+            len(ids),
+            ids,
+            self.starts,
+            self.pair,
+            self.geo,
+            *args,
+            self.stride,
+            self.capacity,
+        )
+
+
+class _Moments(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, c, ids, pairs):
+        n = pairs.channels
+        s = c.new_empty(len(ids) * pairs.atoms, pairs.lm, n)
+        g = c.new_empty(len(ids), 2 * n, pairs.capacity)
+        pairs.launch("moment", ids, c.contiguous(), g)
+        pairs.aggregate(ids, g, None, s)
+        ctx.save_for_backward(ids)
+        ctx.pairs, ctx.shape = pairs, c.shape
+        return s, g
+
+    @staticmethod
+    def backward(ctx, ds, dg):
+        (ids,) = ctx.saved_tensors
+        p = ctx.pairs
+        dc = ds.new_zeros(ctx.shape)
+        p.run(
+            "tiles_ang",
+            p.tiles.shape[1] * 128,
+            len(ids),
+            ids,
+            p.starts,
+            p.pair,
+            p.geo,
+            p.tiles,
+            ds.contiguous(),
+            dg.contiguous(),
+            dc,
+            p.stride,
+            p.capacity,
+        )
+        return dc, None, None
+
+
+class _Forces(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight, g, ids, pairs, virial):
+        f = weight.new_zeros(len(weight), 3)
+        v = weight.new_zeros(len(weight), 9) if virial else None
+        w = weight.contiguous()
+        pairs.launch("force", ids, g, w, f, v)
+        ctx.save_for_backward(ids, g, w)
+        ctx.pairs = pairs
+        return f, v
+
+    @staticmethod
+    def backward(ctx, df, dv):
+        ids, g, w = ctx.saved_tensors
+        dw, dg = torch.empty_like(w), torch.empty_like(g)
+        aux = g.new_empty(len(ids), ctx.pairs.capacity, ctx.pairs.lm + 1)
+        ctx.pairs.launch(
+            "adjoint", ids, g, w, df.contiguous(), None if dv is None else dv.contiguous(), aux, dg
+        )
+        ctx.pairs.aggregate(ids, g, aux, dw)
+        return dw, dg, None, None, None
+
+
+class _Electro(torch.autograd.Function):
+    """The six virial terms are quadratic forms with symmetric matrices.
+    Their derivatives use Wq saved by the forward pass, so backward only
+    streams the potential and the three skew-symmetric force matrices.
+    """
+
+    @staticmethod
+    def forward(ctx, q, ids, cache, virial):
+        q = q.contiguous()
+        h = q.new_zeros(*q.shape, 10)
+        cache.electro("electro", ids, q, h, int(virial))
+        ctx.cache = cache
+        ctx.save_for_backward(ids, h, q)
+        v = (q[:, :, None] * h[:, :, 4:]).sum(1) if virial else None
+        return h[:, :, 0], q[:, :, None] * h[:, :, 1:4], v
+
+    @staticmethod
+    def backward(ctx, dp, df, dv):
+        ids, h, q = ctx.saved_tensors
+        dq = torch.zeros_like(q)
+        ctx.cache.electro(
+            "electro_back",
+            ids,
+            q,
+            dq,
+            h,
+            dp.contiguous(),
+            df.contiguous(),
+            None if dv is None else dv.contiguous(),
+        )
+        return dq, None, None, None
+
+
+def _net_grad(cache, ids, w, x, pd, h, de, dq, db, dout):
+    dw = torch.zeros_like(w)
+    t, d, n = w.shape
+    args = ids, cache.rad.members, cache.rad.offsets
+    cache.run(
+        "net_outer",
+        128 * t * ((d + 31) // 32) * ((n + 31) // 32),
+        len(ids),
+        *args,
+        x,
+        pd,
+        cache.model.q_scaler,
+        dw,
+    )
+    cache.run("net_reduce", 128 * t * ((n + 31) // 32), len(ids), *args, h, pd, de, dq, db, dout)
+    return dw
+
+
+class _Network(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, heads, ids, cache):
+        e = x.new_empty(len(ids), cache.atoms)
+        q = torch.empty_like(e)
+        h = x.new_empty(len(x), w.size(2))
+        cache.run(
+            "ann",
+            cache.atoms * 32,
+            len(ids),
+            ids,
+            cache.locations,
+            x,
+            w,
+            b,
+            heads,
+            cache.model.q_scaler,
+            h,
+            e,
+            q,
+        )
+        ctx.cache = cache
+        ctx.save_for_backward(x, w, b, heads, h, ids)
+        return e, q, h
+
+    @staticmethod
+    def backward(ctx, de, dq, dh):
+        x, w, b, heads, h, ids = ctx.saved_tensors
+        c = ctx.cache
+        dx = torch.empty_like(x)
+        db, dout = torch.zeros_like(b), torch.zeros_like(heads)
+        v = torch.empty_like(h)
+        de, dq = de.contiguous(), dq.contiguous()
+        c.run(
+            "ann_back",
+            c.atoms * 32,
+            len(ids),
+            ids,
+            c.locations,
+            x,
+            w.mT.contiguous(),
+            b,
+            heads,
+            c.model.q_scaler,
+            h,
+            de,
+            dq,
+            dh.contiguous(),
+            dx,
+            v,
+        )
+        return dx, _net_grad(c, ids, w, x, v, h, de, dq, db, dout), db, dout, None, None
+
+
+class _Response(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, h, pot, w, heads, ids, cache):
+        fp = h.new_empty(len(h), w.size(1))
+        pot = pot.contiguous()
+        cache.run(
+            "response_fwd",
+            cache.atoms * 32,
+            len(ids),
+            ids,
+            cache.locations,
+            h,
+            pot,
+            w.mT.contiguous(),
+            heads,
+            cache.model.q_scaler,
+            fp,
+        )
+        ctx.cache = cache
+        ctx.save_for_backward(h, pot, w, heads, ids)
+        return fp
+
+    @staticmethod
+    def backward(ctx, dfp):
+        h, pot, w, heads, ids = ctx.saved_tensors
+        c = ctx.cache
+        dh, dp, dout = torch.empty_like(h), torch.empty_like(pot), torch.zeros_like(heads)
+        v, g = torch.empty_like(h), torch.empty_like(h)
+        dfp = dfp.contiguous()
+        c.run(
+            "response_back",
+            c.atoms * 32,
+            len(ids),
+            ids,
+            c.locations,
+            h,
+            pot,
+            w,
+            heads,
+            c.model.q_scaler,
+            dfp.contiguous(),
+            dh,
+            dp,
+            g,
+            v,
+        )
+        return dh, dp, _net_grad(c, ids, w, dfp, v, g, None, pot, None, dout), dout, None, None
+
+
+class Geometry:
+    @torch.no_grad()
+    def __init__(self, model, store):
+        from .kernels import Kernels
+
+        self.model = model
+        self.has_virial = store.has_virial
+        dev = self.device = store.device
+        a = self.atoms = int(store._nat.max())
+        self.run = Kernels(dev, model, a)
+        self.rad = _RadialGeometry(self, store)
+        self.ang = _AngularGeometry(
+            self, store, model.n_max_angular + 1, model.basis_size_angular + 1, model.num_lm
+        )
+        self.nat = store._nat_t.to(dev, torch.int32)
+        self.zbl = torch.zeros(store.n, a, device=dev, dtype=torch.float32)
+        for start in range(0, store.n, 16):
+            end = min(start + 16, store.n)
+            batch = store.collate(list(range(start, end)))
+            base = batch["struct_offsets"]
+            self.rad.fill(batch, start, end, base)
+            if model.zbl is not None:
+                i = batch["pair_i_ang"]
+                e, dz = ops.compute_zbl_pair(
+                    batch["atom_types"],
+                    i,
+                    batch["pair_j_ang"],
+                    batch["rij_ang"],
+                    model.zbl_zizj_pair,
+                    model.zbl_a_inv_pair,
+                    model.zbl_rc_inner_pair,
+                    model.zbl_rc_outer_pair,
+                    need_grad=True,
+                    phi_tab=model.zbl_phi_pair if model.zbl_flexible is not None else None,
+                )
+                sid = batch["struct_idx"][i]
+                self.zbl[start:end].view(-1).scatter_add_(0, sid * a + i - base[sid], e)
+            else:
+                dz = torch.zeros_like(batch["rij_ang"])
+            self.ang.fill(batch, start, end, base, dz)
+
+        def padded(t, value=0):
+            return torch.nn.utils.rnn.pad_sequence(
+                t.split(store.natoms), batch_first=True, padding_value=value
+            ).to(dev)
+
+        self.mask = torch.arange(a, device=dev)[None] < self.nat[:, None]
+        self.types = padded(store._at_all)
+        self.type_ids = self.types.int()
+        self.targets = dict(
+            energy=store._energy_t.to(dev),
+            weight=store._w_t.to(dev),
+            virial=store._v_all.to(dev),
+            forces=padded(store._f_all),
+            charge=torch.tensor(store.charge, device=dev, dtype=store.dtype),
+            natoms=self.nat.float(),
+        )
+        # Group rows for each species for the coefficient and network
+        # gradients. A negative type marks padding in the forward kernels.
+        self.locations = self.type_ids.masked_fill(~self.mask, -1)
+        self.rad.loc = self.locations
+        self.rad.members = self.locations.masked_fill(~self.mask, model.num_types).argsort(1).int()
+        self.rad.offsets = torch.zeros(store.n, model.num_types + 1, dtype=torch.int32, device=dev)
+        self.rad.offsets[:, 1:] = torch.stack(
+            [(self.locations == i).sum(1) for i in range(model.num_types)], 1
+        ).cumsum(1)
+        self.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=dev)
+        self._build_electro(store)
+
+    def _build_electro(self, store):
+        # C_ij = K sum_k G cos(phase_i - phase_j). B has the corresponding
+        # sine and 2*k factor. W multiplies C's summand by I - akf*k*k^T.
+        # Group equal shapes only during setup. At replay any cells can mix.
+        offsets = np.r_[0, (store._nat**2).cumsum()]
+        self.offsets = torch.as_tensor(offsets, device=self.device, dtype=torch.int32)
+        self.matrix = self.zbl.new_empty(10, int(offsets[-1]))
+        pos = store._pos_all.to(self.device)
+        groups = {}
+        for f, key in enumerate(zip(store.kids, store.natoms)):
+            groups.setdefault(key, []).append(f)
+        for (kid, n), frames in groups.items():
+            tab = store.ktab[store.koff[kid] : store.koff[kid + 1]]
+            k, w = tab[:, :3], tab[:, 3] * K_C_SP
+            akf = 2 * self.model.ewald.alpha_factor + 2 / k.square().sum(1)
+            factors = [w, *(2 * w * k.T)]
+            for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)):
+                factors.append(w * (float(i == j) - akf * k[:, i] * k[:, j]))
+            factors = torch.stack(factors).repeat(1, 2)
+            chunk = max(1, 8_000_000 // max(1, n * max(n, len(k))))
+            for start in range(0, len(frames), chunk):
+                sub = frames[start : start + chunk]
+                p = torch.cat([pos[store._nat_cum[f] : store._nat_cum[f + 1]] for f in sub])
+                phase = (p @ k.T).view(len(sub), n, len(k))
+                c, s = phase.cos(), phase.sin()
+                cos = torch.cat((c, s), 2)
+                sin = torch.cat((s, -c), 2)
+                rows = (
+                    torch.as_tensor(offsets[sub], device=self.device)[:, None]
+                    + torch.arange(n * n, device=self.device)
+                ).flatten()
+                for col, weight in enumerate(factors):
+                    odd = 1 <= col <= 3
+                    raw = ((sin if odd else cos) * weight) @ cos.mT
+                    mat = (raw - raw.mT if odd else raw + raw.mT) * 0.5
+                    self.matrix[col].index_copy_(0, rows, mat.flatten())
+
+    def electro(self, name, ids, src, dst, *args):
+        self.run(
+            name,
+            self.atoms * 32,
+            len(ids),
+            ids,
+            self.nat,
+            self.offsets,
+            self.matrix,
+            src,
+            dst,
+            self.matrix.size(1),
+            *args,
+        )
+
+    def angular(self, s, fp=None, dw=None):
+        mode = 0 if fp is None else 1 if dw is None else 2
+        ds = torch.empty_like(s) if mode else None
+        y = s.new_empty(len(s), self.model.dim - self.model.dim_radial) if mode != 1 else None
+        self.run("angular", self.atoms * s.size(2), len(s) // self.atoms, s, fp, dw, y, ds, mode)
+        return y, ds
+
+    def forward(self, ids, virial=True, project=True, parameters=None):
+        """One dense batch. Padded atoms carry zero charge, energy and force."""
+        m = self.model
+
+        def weight(p):
+            return p if parameters is None else parameters.get(p, p)
+
+        ids = ids.to(device=self.device, dtype=torch.int32).contiguous()
+        valid = self.mask.index_select(0, ids)
+        na = self.targets["natoms"].index_select(0, ids)
+        charge = self.targets["charge"].index_select(0, ids)
+        cr = weight(m.c_param_2).transpose(1, 2).contiguous()
+        r = _Radial.apply(cr, ids, self.rad)
+        s, ga = _Moments.apply(weight(m.c_param_3), ids, self.ang)
+        desc = torch.cat((r, _Descriptors.apply(s, self)), 1)
+        w0 = torch.stack([weight(net.w0) for net in m.fitting_nets])
+        b0 = torch.stack([weight(net.b0) for net in m.fitting_nets])
+        heads = torch.stack([weight(net.w1) for net in m.fitting_nets])
+        ei, qi, hidden = _Network.apply(desc, w0, b0, heads, ids, self)
+        ei = ei - weight(m.b1)
+        qi = qi * valid
+        total_q = qi.sum(1)
+        q = (qi + ((charge - total_q) / na)[:, None]) * valid
+        potential, fe, ve = _Electro.apply(q, ids, self, virial)
+        if m.ewald.self_energy:
+            potential = potential - (K_C_SP * m.ewald.alpha / np.sqrt(np.pi)) * q
+        ee = (q * potential).sum(1)
+        d = 2 * potential
+        if project:
+            d = d - (d.sum(1) / na)[:, None]
+        fp = _Response.apply(hidden, d, w0, heads, ids, self)
+        rad, ang = fp.split((m.dim_radial, m.dim - m.dim_radial), 1)
+        w = _Weights.apply(s, ang, self)
+        fr, vr = _RadialForces.apply(cr, rad, ids, self.rad, virial)
+        fa, va = _Forces.apply(w, ga, ids, self.ang, virial)
+        force = (fr + fa).view(len(ids), self.atoms, 3) + fe
+        vs = None
+        if virial:
+            vs = vr + va.view(len(ids), self.atoms, 9).sum(1) + ve.index_select(1, self.full)
+        ref = m.energy_reference[self.types.index_select(0, ids)]
+        et = ((ei + self.zbl.index_select(0, ids) + ref) * valid).sum(1) + ee
+        return dict(
+            Etot=et,
+            E_elec=ee,
+            forces=force,
+            v_sys=vs,
+            q=qi,
+            total_q=total_q,
+            descriptors=desc.view(len(ids), self.atoms, -1),
+        )
+
+
+class _Descriptors(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, s, cache):
+        ctx.cache = cache
+        ctx.save_for_backward(s)
+        return cache.angular(s)[0]
+
+    @staticmethod
+    def backward(ctx, grad):
+        (s,) = ctx.saved_tensors
+        return ctx.cache.angular(s, grad.contiguous())[1], None
+
+
+class _Weights(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, s, fp, cache):
+        ctx.cache = cache
+        fp = fp.contiguous()
+        ctx.save_for_backward(s, fp)
+        return cache.angular(s, fp)[1]
+
+    @staticmethod
+    def backward(ctx, grad):
+        s, fp = ctx.saved_tensors
+        dp, ds = ctx.cache.angular(s, fp, grad.contiguous())
+        return ds, dp, None
+
+
+def cache_bytes(model, store, batch_size):
+    """Estimate resident geometry and reserve scratch for graph capture."""
+    pr, pa = int(store._nrad.sum()), int(store._nang.sum())
+    nr, na = model.n_max_radial + 1, model.n_max_angular + 1
+    kr, ka = model.basis_size_radial + 1, model.basis_size_angular + 1
+    matrix = 10 * int(store._nat @ store._nat)
+    fields = [
+        pr * (6 + 2 * kr),
+        store.n * int(store._nat.max()) * model.num_types * (kr + 1),
+        pa * (11 + 2 * ka + 2 * model.num_lm),
+        matrix,
+        store.n * int(store._nat.max()) * (16 + 2 * model.num_types),
+        store.n * 2 * (model.num_types**2 + int(store._nang.max()) // 128),
+    ]
+    words = sum(fields)
+    # Keep kernel indexing signed int32, including the padded workspaces.
+    peak = batch_size * int(store._nat.max())
+    scratch = (
+        batch_size * (int(store._nrad.max()) + int(store._nang.max()) * (na * 4 + model.num_lm + 1))
+        + peak
+        * (
+            model.num_types * kr * 2
+            + na * model.num_lm * 5
+            + model.dim * 16
+            + model.num_neurons * 10
+        )
+        + model.num_types**2 * (nr * kr + na * ka)
+    )
+    if max(fields) >= 2**31 or scratch >= 2**31 or batch_size > 65535:
+        raise ValueError("geometry or scratch exceeds CUDA indexing limits")
+    return 4 * (words + scratch)
+
+
+def _check_inputs(model, store, validation, batch_size):
+    if store.device.type != "cuda" or torch.version.hip or store.dtype != torch.float32:
+        raise ValueError("requires NVIDIA CUDA and float32")
+    if torch.are_deterministic_algorithms_enabled():
+        raise ValueError("the cached kernels use floating-point atomic reductions")
+    if torch.is_autocast_enabled():
+        raise ValueError("autocast is incompatible with the FP32 geometry cache")
+    if torch.backends.cuda.matmul.allow_tf32:
+        raise ValueError("requires full FP32 matrix multiplication")
+    if model.c_param_3 is None or model.l_max_3b < (2 if model.has_q_222 or model.has_q_112 else 1):
+        raise ValueError("unsupported angular channels")
+    if model.num_neurons > 128 or model.dim > 256 or model.num_lm > 80:
+        raise ValueError("network too wide for fused kernels")
+    stores = [s for s in (store, validation) if s is not None]
+    for s in stores:
+        if s.neighbor_mode != "compact":
+            raise ValueError("requires compact neighbors")
+        if s.n_energy != s.n or s.n_forces != s.n or s.n_virial not in (0, s.n):
+            raise ValueError(
+                "requires full energy and force labels and uniform virial availability"
+            )
+    if (
+        max(
+            model.n_max_radial,
+            model.n_max_angular,
+            model.basis_size_radial,
+            model.basis_size_angular,
+        )
+        > 15
+    ):
+        raise ValueError("basis or channels too large for fused kernels")
+    estimate = sum(cache_bytes(model, s, min(batch_size, s.n)) for s in stores)
+    free, _ = torch.cuda.mem_get_info(store.device)
+    reusable = torch.cuda.memory_reserved(store.device) - torch.cuda.memory_allocated(store.device)
+    if estimate + 768 * 2**20 > 0.9 * (free + reusable):
+        raise ValueError(f"insufficient free memory for {estimate/2**30:.2f} GiB plus scratch")
+    return stores
+
+
+def precompile(model, store, validation, batch_size):
+    """Hide compilation behind scaler and optimizer initialization."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    stores = _check_inputs(model, store, validation, batch_size)
+    arch = "%d%d" % torch.cuda.get_device_capability(store.device)
+    shapes = sorted(set(int(s._nat.max()) for s in stores))
+
+    def build():
+        from .kernels import compile_model
+
+        for atoms in shapes:
+            compile_model(arch, model, atoms)
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    job = pool.submit(build)
+    pool.shutdown(wait=False)
+    return job
+
+
+def prepare(model, store, validation, batch_size):
+    """Prepare both splits before any training steps, or report a fallback."""
+    _check_inputs(model, store, validation, batch_size)
+    train = Geometry(model, store)
+    valid = Geometry(model, validation) if validation is not None else None
+    return train, valid
+
+
+class ValidationGraph:
+    """Replay validation without building a Python op graph for each batch.
+
+    The validation split never shuffles. Keep a fixed validation batch size
+    across optimizer stages and apply the current loss weights after reduction.
+    """
+
+    @torch.no_grad()
+    def __init__(self, cache, size, lambdas, type_weight):
+        self.cache = cache
+        self.type_weight = type_weight
+        n = len(cache.nat)
+        size = min(n, size)
+        idx = torch.arange(((n + size - 1) // size) * size, device=cache.device, dtype=torch.int32)
+        self.groups = idx.clamp_max(n - 1).split(size)
+        self.masks = (idx < n).float().split(size)
+        self.ids = self.groups[0].clone()
+        self.active = self.masks[0].clone()
+
+        def step():
+            return objective(cache, self.ids, self.active, lambdas, type_weight, training=False)[1]
+
+        with torch.cuda.device(cache.device):
+            self.graph = torch.cuda.CUDAGraph()
+            stream = torch.cuda.Stream(device=cache.device)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                step()
+                stream.synchronize()
+                self.graph.capture_begin()
+                try:
+                    self.stats = step()
+                finally:
+                    self.graph.capture_end()
+            torch.cuda.current_stream().wait_stream(stream)
+
+    @torch.no_grad()
+    def __call__(self, lambdas):
+        total = torch.zeros_like(self.stats)
+        for ids, mask in zip(self.groups, self.masks):
+            self.ids.copy_(ids)
+            self.active.copy_(mask)
+            self.graph.replay()
+            total.add_(self.stats)
+        return _metrics(total, lambdas)
+
+
+class StepGraph:
+    """Capture training on a side stream. For fused AdamW use its device
+    overflow flag to skip nonfinite steps, avoiding a host sync per batch.
+    Keep the optimizer's tensors and checkpoint format unchanged.
+    """
+
+    def __init__(self, cache, size, lambdas, type_weight, max_norm, *, warmup=True, optim=None):
+        self.cache = cache
+        self.ids = torch.zeros(size, device=cache.device, dtype=torch.int32)
+        self.active = torch.ones(size, device=cache.device, dtype=torch.float32)
+        self.lambdas = lambdas
+        self.type_weight = type_weight
+        self.max_norm = max_norm
+        self.optimizer = None
+        if (
+            type(optim) is torch.optim.AdamW
+            and len(optim.param_groups) == 1
+            and optim.param_groups[0].get("fused")
+            and getattr(optim, "_step_supports_amp_scaling", False)
+        ):
+            self.optimizer = optim
+            self.bad = self.active.new_zeros(())
+            self.lr = self.active.new_tensor(optim.param_groups[0]["lr"])
+        self.params = [p for p in cache.model.parameters() if p.requires_grad]
+        with torch.cuda.device(cache.device):
+            self._capture(warmup)
+
+    def _capture(self, warmup):
+        cache = self.cache
+        self.graph = torch.cuda.CUDAGraph()
+        # b1 is solved at epoch boundaries, outside AdamW. Its gradient
+        # participates in clipping and survives optimizer.zero_grad().
+        bias = cache.model.b1
+        carry = bias.grad if bias.grad is not None else torch.zeros_like(bias)
+        stream = torch.cuda.Stream(device=cache.device)
+        stream.wait_stream(torch.cuda.current_stream(cache.device))
+        with torch.cuda.stream(stream):
+            # The first stage loads every kernel and initializes cuBLAS.
+            # A change in the batch length only changes the launch grids.
+            if warmup:
+                bias.grad = carry.clone()
+                self._step()
+            else:
+                cache.model.zero_grad(set_to_none=True)
+            bias.grad = carry
+            if self.optimizer is not None:
+                # Allocate Adam state outside capture. A skipped step changes
+                # neither the weights nor the counters, including on restart.
+                for p in self.optimizer.param_groups[0]["params"]:
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p)
+                self._adam(self.bad.new_ones(()))
+            # Warm-up runs on this stream. Capture directly to avoid a
+            # process-wide garbage collection at every stage change.
+            stream.synchronize()
+            torch.cuda.empty_cache()
+            self.graph.capture_begin()
+            try:
+                self.stats, self.finite = self._step()
+                if self.optimizer is not None:
+                    skip = (~self.finite).float()
+                    self._adam(skip)
+                    self.bad.add_(skip)
+            finally:
+                self.graph.capture_end()
+        torch.cuda.current_stream(cache.device).wait_stream(stream)
+
+    def _adam(self, skip):
+        # The fused optimizer supports a device learning rate and overflow
+        # flag. Restore the host options for the scheduler and state_dict.
+        opt = self.optimizer
+        group = opt.param_groups[0]
+        lr, capturable = group["lr"], group["capturable"]
+        group["lr"], group["capturable"] = self.lr, True
+        opt.found_inf = skip
+        try:
+            opt.step()
+        finally:
+            del opt.found_inf
+            group["lr"], group["capturable"] = lr, capturable
+
+    def _step(self):
+        cache, ids, active = self.cache, self.ids, self.active
+        for p in self.params:
+            if p is not cache.model.b1:
+                p.grad = None
+        # Use fresh autograd leaves on the capture stream. Aliases share
+        # storage with the optimizer, but no AccumulateGrad node with
+        # any preceding eager computation on the default stream.
+        leaves = {p: p.detach().requires_grad_() for p in self.params}
+        loss, stats = objective(
+            cache, ids, active, self.lambdas, self.type_weight, parameters=leaves
+        )
+        grads = torch.autograd.grad(loss, tuple(leaves.values()))
+        for p, grad in zip(self.params, grads):
+            if p is cache.model.b1:
+                p.grad.add_(grad)
+            else:
+                p.grad = grad.contiguous()
+        if self.max_norm > 0:
+            norm = torch.nn.utils.clip_grad_norm_(self.params, self.max_norm)
+        else:
+            norm = torch.stack([p.grad.norm() for p in self.params]).norm()
+        return stats, torch.isfinite(norm)
+
+    def epoch(self, chunks, optim, on_submitted=None):
+        sums = torch.zeros_like(self.stats)
+        bad = 0
+        if self.optimizer is not None:
+            if optim is not self.optimizer:
+                raise ValueError("the captured optimizer has changed")
+            self.bad.zero_()
+            self.lr.fill_(optim.param_groups[0]["lr"])
+        # Transfer the full permutation once. Unused rows of the final
+        # batch duplicate a valid frame but have zero weight and count.
+        size = len(self.ids)
+        plan = np.empty((len(chunks), size), dtype=np.int32)
+        for row, chunk in zip(plan, chunks):
+            row[: len(chunk)] = chunk
+            row[len(chunk) :] = chunk[0]
+        batches = torch.from_numpy(plan).to(self.ids.device, non_blocking=True)
+        self.active.fill_(1)
+        for i, chunk in enumerate(chunks):
+            self.ids.copy_(batches[i])
+            if len(chunk) < size:
+                self.active[len(chunk) :].zero_()
+            self.graph.replay()
+            if self.optimizer is None:
+                if self.finite:
+                    optim.step()
+                else:
+                    bad += 1
+            sums.add_(self.stats)
+            if len(chunk) < size:
+                self.active.fill_(1)
+        # Formatting models holds the GIL. Start it only after the GPU
+        # has the full epoch queued, before waiting for the result.
+        if on_submitted is not None:
+            on_submitted()
+        if self.optimizer is not None:
+            bad = int(self.bad.item())
+        return dict(zip(STAT_NAMES, sums.unbind())), bad
+
+
+STAT_NAMES = ("E", "F", "V", "Q", "nE", "nF", "nV", "nQ", "qmag", "b1_num", "b1_den")
+
+
+class _Errors(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, e, f, v, q, raw, ids, active, tw, cache, training):
+        data = cache.targets
+        if tw is not None and (tw.dtype != torch.float32 or tw.numel() < cache.model.num_types):
+            raise ValueError("type_weight needs one FP32 weight per element")
+        tw = tw.contiguous() if tw is not None else None
+        args = (
+            ids,
+            cache.nat,
+            cache.type_ids,
+            active,
+            tw,
+            data["weight"],
+            data["energy"],
+            data["forces"],
+            data["virial"],
+            data["charge"],
+            e,
+            f,
+            v,
+            q,
+        )
+        rows = e.new_empty(len(ids), len(STAT_NAMES))
+        cache.run("errors", 128, len(ids), *args, raw, rows, int(training))
+        ctx.cache = cache
+        ctx.training = training
+        ctx.save_for_backward(*args)
+        return rows.sum(0)
+
+    @staticmethod
+    def backward(ctx, grad):
+        args = ctx.saved_tensors
+        e, f, v, q = args[-4:]
+        de, df, dq = torch.empty_like(e), torch.empty_like(f), torch.empty_like(q)
+        dv = torch.empty_like(v) if v is not None else None
+        ctx.cache.run(
+            "errors_grad", 128, len(e), *args, grad.contiguous(), de, df, dv, dq, int(ctx.training)
+        )
+        return de, df, dv, dq, None, None, None, None, None, None
+
+
+def objective(
+    cache, ids, active, lambdas, type_weight, training=True, outputs=None, parameters=None
+):
+    # Match the trainer's loss and its separate reporting convention, including
+    # the second division by six for the training virial term. The existing
+    # validation path uses the charge-fixed derivative before mean subtraction.
+    if active.shape != ids.shape or ids.ndim != 1 or active.dtype != torch.float32:
+        raise ValueError("expected one FP32 mask entry per frame")
+    ids = ids.to(device=cache.device, dtype=torch.int32).contiguous()
+    out = cache.forward(ids, virial=cache.has_virial, project=training, parameters=parameters)
+    if outputs is not None:
+        outputs.append((out["Etot"], out["q"], out["forces"], out["v_sys"]))
+    stats = _Errors.apply(
+        out["Etot"],
+        out["forces"],
+        out["v_sys"],
+        out["total_q"],
+        out["q"],
+        ids,
+        active,
+        type_weight,
+        cache,
+        training,
+    )
+    se, sf, sv, sq, ne, nf = stats[:6].unbind()
+    loss = (
+        lambdas["lambda_e"] * (se / ne)
+        + lambdas["lambda_f"] * (sf / nf)
+        + lambdas["lambda_v"] * (sv / ne)
+        + lambdas["lambda_q"] * (sq / ne)
+    )
+    return loss, stats.detach()
+
+
+@torch.no_grad()
+def evaluate(cache, batch_size, lambdas, type_weight, outputs=None):
+    ids = torch.arange(len(cache.nat), dtype=torch.int32, device=cache.device)
+    totals = []
+    for group in ids.split(batch_size):
+        active = torch.ones_like(group, dtype=torch.float32)
+        _, stats = objective(
+            cache, group, active, lambdas, type_weight, training=False, outputs=outputs
+        )
+        totals.append(stats)
+    return _metrics(torch.stack(totals).sum(0), lambdas)
+
+
+def _metrics(total, lambdas):
+    sums = dict(zip(STAT_NAMES, total.tolist()))
+    values = {k: (sums[k] / max(1, sums["n" + k])) ** 0.5 for k in "EFVQ"}
+    return dict(
+        loss=sum(lambdas["lambda_" + k.lower()] * values[k] for k in values),
+        rmse_e=values["E"],
+        rmse_f=values["F"],
+        rmse_v=values["V"],
+        rmse_q=values["Q"],
+        q_mag=sums["qmag"] / sums["nF"],
+    )

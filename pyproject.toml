@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torchnep-qnep"
+version = "0.1.0"
+description = "Fast qNEP (GPUMD model qnep3) trainer built on TorchNEP"
+requires-python = ">=3.9"
+dependencies = ["torch>=2.0", "numpy>=1.23", "torchnep>=1.0.7"]
+
+[project.optional-dependencies]
+fast = ["cuda-bindings>=12.8", "scipy>=1.8"]
+
+[project.scripts]
+qnep-train = "torchnep_qnep.__main__:main"
+
+[tool.setuptools]
+packages = ["torchnep_qnep"]
+
+[tool.setuptools.package-data]
+torchnep_qnep = ["fast.cu"]

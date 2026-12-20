@@ -1,0 +1,166 @@
+"""``nep.in`` parsing for the qNEP trainer.
+
+Reuses :func:`torchnep.data.parse_nep_in` for every keyword TorchNEP already
+knows (type/cutoff/n_max/basis_size/l_max/neuron/zbl/lambda_*/lr/batch/epoch/...)
+and adds the qNEP + two-step keywords TorchNEP rejects:
+
+    model qnep3                # or: charge_mode 3   (qnep2 also accepted)
+    lambda_q 0.1               # weight of the total-charge residual RMSE
+    type_weight 5 1 1 1 1 5    # force-loss weight per element (GPUMD keyword)
+
+    stage2 1                   # two-step training (GPUMD's 两步法)
+    start_stage2 400           # epoch at which stage 2 starts
+    stage2_lr 0.001
+    stage2_batch 64            # optional: bigger batch, smaller LR ...
+    stage2_lambda_e 1.0        # ... and energy-heavy weights in stage 2
+    stage2_lambda_f 0.05
+    stage2_lambda_v 0.1
+
+``stage2_*`` weights/lr/batch fall back to the stage-1 values when unset, so
+``stage2 1`` alone is enough for the standard two-step schedule.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from typing import Dict, Any
+
+from torchnep.data import parse_nep_in
+
+# Extra keywords understood only by this trainer (torchnep rejects them).
+QNEP_ONLY_KEYWORDS = {
+    "model", "charge_mode", "lambda_q", "flip_charge", "type_weight",
+    "stage2_batch", "stage2_weight_decay", "generation", "output_interval",
+    "charge_init", "energy_reference", "use_gpumd_qscaler", "valid_interval",
+    "prediction", "output_descriptor", "fine_tune",
+    "import_q_scaler", "seed", "population", "save_potential", "sigma0",
+    "lambda_1", "lambda_2", "lambda_shear", "force_delta",
+}
+
+
+# GPUMD keywords this trainer accepts but does not act on: the SNES-specific
+# ones have no meaning for a gradient optimiser, and the L1/L2 regularisers are
+# covered by ``weight_decay``.
+_IGNORED = {"population", "sigma0", "save_potential", "seed", "lambda_1",
+            "lambda_2", "lambda_shear", "force_delta", "import_q_scaler",
+            "fine_tune", "prediction", "output_descriptor"}
+
+
+def _strip_qnep_lines(path: str) -> str:
+    """Return the nep.in text with qNEP-only keywords commented out."""
+    with open(path) as f:
+        lines = f.readlines()
+    out = []
+    for line in lines:
+        stripped = line.split("#")[0].strip()
+        if stripped:
+            key = stripped.split()[0].lower()
+            if key in QNEP_ONLY_KEYWORDS:
+                out.append("# " + line)
+                continue
+        out.append(line)
+    return "".join(out)
+
+
+def parse_qnep_in(path: str) -> Dict[str, Any]:
+    """Parse a qNEP ``nep.in`` into the TorchNEP config dict + qNEP keys."""
+    extras: Dict[str, Any] = {}
+
+    with open(path) as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.split("#")[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            key = parts[0].lower()
+            try:
+                if key == "model":
+                    name = parts[1].lower()
+                    if name not in ("qnep2", "qnep3"):
+                        raise ValueError(
+                            f"model '{parts[1]}' is not supported — use "
+                            f"'model qnep3' (or qnep2)")
+                    extras["charge_mode"] = {"qnep2": 2, "qnep3": 3}[name]
+                elif key == "charge_mode":
+                    mode = int(parts[1])
+                    if mode not in (2, 3):
+                        raise ValueError(
+                            "charge_mode must be 2 (qnep2) or 3 (qnep3)")
+                    extras["charge_mode"] = mode
+                elif key == "lambda_q":
+                    extras["lambda_q"] = float(parts[1])
+                elif key == "flip_charge":
+                    extras["flip_charge"] = int(parts[1]) != 0
+                elif key == "type_weight":
+                    extras["type_weight"] = [float(x) for x in parts[1:]]
+                elif key == "stage2_batch":
+                    extras["stage2_batch_size"] = int(parts[1])
+                elif key == "stage2_weight_decay":
+                    extras["stage2_weight_decay"] = float(parts[1])
+                elif key == "generation":
+                    # accepted for GPUMD-config compatibility: converted to
+                    # epochs by the caller if 'epoch' is absent.
+                    extras["_generation"] = int(parts[1])
+                elif key == "output_interval":
+                    extras["output_interval"] = max(1, int(parts[1]))
+                elif key == "charge_init":
+                    extras["charge_init"] = float(parts[1])
+                elif key == "energy_reference":
+                    # "energy_reference 0" (WPE/legacy-compatible) or an
+                    # explicit per-element list
+                    if len(parts) == 2 and parts[1].lower() in ("auto", "zero"):
+                        extras["energy_reference_mode"] = parts[1].lower()
+                    elif len(parts) == 2 and parts[1] == "0":
+                        extras["energy_reference_mode"] = "zero"
+                    else:
+                        extras["energy_reference_mode"] = ",".join(parts[1:])
+                elif key == "use_gpumd_qscaler":
+                    extras["use_gpumd_qscaler"] = int(parts[1]) != 0
+                elif key == "valid_interval":
+                    extras["valid_interval"] = max(1, int(parts[1]))
+            except (IndexError, ValueError) as exc:
+                raise ValueError(f"{path}, line {lineno}: {exc}") from None
+            if key in _IGNORED:
+                extras.setdefault("_ignored", []).append(key)
+
+    # Parse everything else with TorchNEP's own (strict) parser.
+    fd, tmp = tempfile.mkstemp(suffix=".nep_in")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(_strip_qnep_lines(path))
+        config = parse_nep_in(tmp)
+    finally:
+        os.unlink(tmp)
+
+    config.update(extras)
+
+    # ---- defaults --------------------------------------------------------
+    config.setdefault("charge_mode", 3)
+    config.setdefault("lambda_q", 0.1)          # GPUMD's lambda_q default
+    config.setdefault("flip_charge", False)
+    config.setdefault("stage2_batch_size", None)
+    config.setdefault("stage2_weight_decay", None)
+    config.setdefault("output_interval", 1)
+    config.setdefault("valid_interval", 1)
+    config.setdefault("charge_init", 0.05)
+
+    if config.get("_ignored"):
+        config["_ignored"] = sorted(set(config["_ignored"]))
+
+    nt = config["num_types"]
+    tw = config.get("type_weight")
+    if tw is not None and len(tw) != nt:
+        raise ValueError(
+            f"type_weight has {len(tw)} values for {nt} elements")
+    return config
+
+
+def describe(config: dict) -> str:
+    """One-line summary of the architecture (for logs)."""
+    mode = {2: "qnep2", 3: "qnep3"}.get(config.get("charge_mode"), "?")
+    return (f"{mode}, {config['num_types']} types {config['type_names']}, "
+            f"cutoff {config['cutoff_radial']}/{config['cutoff_angular']} A, "
+            f"n_max {config['n_max_radial']}/{config['n_max_angular']}, "
+            f"basis {config['basis_size_radial']}/{config['basis_size_angular']}, "
+            f"l_max {config['l_max']}, neuron {config['neuron']}")
