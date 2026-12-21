@@ -818,7 +818,7 @@ def _read_blocks(path: str) -> Tuple[List[str], Dict[str, np.ndarray]]:
     return fields, {k: np.asarray(v, dtype=np.float64) for k, v in blocks.items()}
 
 
-def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
+def load_qnep_txt(path: str, config: Optional[dict] = None, *, dtype=None) -> QNEPModel:
     """Load a nep/qnep2/qnep3 ``nep.txt`` written by GPUMD or :meth:`save_qnep_txt`.
 
     ``config`` may be given to override architecture hyper-parameters; by
@@ -870,6 +870,8 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
         if any(int(x) <= 0 for x in rows[0][3:]):
             raise ValueError(f"{path}: invalid neighbor limits")
         model = QNEPModel(cfg)
+        if dtype is not None:
+            model.to(dtype=dtype)
         if count != model.num_qnep_parameters() + model.dim:
             raise ValueError(f"{path}: incorrect legacy parameter count")
         model.load_weights_from_nep_txt(path)
@@ -928,6 +930,8 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
     cfg.setdefault("neuron", 30)
     cfg.setdefault("l_max", [4, 1, 0])
     model = QNEPModel(cfg)
+    if dtype is not None:
+        model.to(dtype=dtype)
     # Keep the full config so callers can rebuild neighbour lists / data
     # stores for this model without re-deriving anything.
     model.config = dict(cfg)
@@ -948,12 +952,12 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
 
     for net in model.fitting_nets:
         # file is (neurons, dim) in GPUMD's descriptor order -> ours
-        net.w0.data.copy_(take(n * d).reshape(n, d).T.float())
-        net.b0.data.copy_(take(n).float())
-        net.w1.data.copy_(take(net.w1.numel()).reshape_as(net.w1).float())
+        net.w0.data.copy_(take(n * d).reshape(n, d).T)
+        net.b0.data.copy_(take(n))
+        net.w1.data.copy_(take(net.w1.numel()).reshape_as(net.w1))
     if model.charge_mode:
-        model.sqrt_epsilon_inf.data.copy_(take(1).float()[0])
-    model.b1.data.copy_(take(1).float()[0])
+        model.sqrt_epsilon_inf.data.copy_(take(1)[0])
+    model.b1.data.copy_(take(1)[0])
     # Descriptor coefficients: GPUMD stores them as
     #   c[((t1*T + t2)*(n_max+1) + n)*(basis+1) + k]
     # (get_c_index: type pair outer, then n, then basis k), i.e. shape
@@ -961,18 +965,18 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
     n2 = (model.n_max_radial + 1) * (model.basis_size_radial + 1)
     model.c_param_2.data.copy_(
         take(n2 * t * t).reshape(t, t, model.n_max_radial + 1,
-                                 model.basis_size_radial + 1).float())
+                                 model.basis_size_radial + 1))
     if model.c_param_3 is not None:
         n3 = (model.n_max_angular + 1) * (model.basis_size_angular + 1)
         model.c_param_3.data.copy_(
             take(n3 * t * t).reshape(t, t, model.n_max_angular + 1,
-                                     model.basis_size_angular + 1).float())
+                                     model.basis_size_angular + 1))
     qs = np.ascontiguousarray(blocks["q_scaler"])
-    model.q_scaler.copy_(torch.from_numpy(qs).float())
+    model.q_scaler.copy_(torch.from_numpy(qs))
 
     for line in fields:
         parts = line.split()
         if parts[0].lower() == "energy_reference":
             model.energy_reference.copy_(
-                torch.tensor([float(x) for x in parts[1:1 + t]]))
+                torch.tensor([float(x) for x in parts[1:1 + t]], dtype=model.energy_reference.dtype))
     return model

@@ -981,7 +981,7 @@ def _initial_model(cfg, dev, dt, ref, checkpoint, finetune_from):
             source = dict(source, zbl_flexible=state["zbl_flexible"].tolist())
     elif finetune_from:
         from .model import load_qnep_txt
-        initial = load_qnep_txt(finetune_from)
+        initial = load_qnep_txt(finetune_from, dtype=dt)
         if initial.charge_mode != cfg["charge_mode"] or initial.type_names != cfg["type_names"]:
             raise ValueError("finetune model and element order must match nep.in")
         source = initial.config

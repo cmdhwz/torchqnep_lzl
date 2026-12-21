@@ -145,9 +145,9 @@ def predict_qnep(model_path: str, data_file: str, output_dir: str = "prediction"
     from .data import QNEPDataStore, read_qnep_xyz, training_structures
     from .model import load_qnep_txt
 
-    model = load_qnep_txt(model_path)
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     dt = torch.float64 if dtype == "float64" else torch.float32
+    model = load_qnep_txt(model_path, dtype=dt)
     model.to(dev).to(dt)
     # Reuse the config the loader reconstructed (keeps q_222 / q_1111 flags).
     cfg = dict(model.config)

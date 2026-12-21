@@ -36,6 +36,30 @@ def test_legacy_nep_roundtrip(inputs, tmp_path):
     assert torch.count_nonzero(loaded.energy_reference) == 0
 
 
+@pytest.mark.parametrize("legacy,mode", [(True, 0), (False, 0), (False, 2), (False, 3)])
+def test_load_preserves_double_precision(inputs, tmp_path, legacy, mode):
+    cfg = parse_qnep_in(str(inputs[0]))
+    cfg.update(charge_mode=mode, zbl=None, zbl_flexible=None,
+               typewise_cutoff_zbl_factor=None)
+    model = QNEPModel(cfg).double()
+    value = 0.123456789
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if not name.endswith("._anchor"):  # Ewald device placeholder, absent from the potential
+                parameter.fill_(value)
+        model.q_scaler.fill_(value)
+        model.energy_reference.fill_(0 if legacy else value)
+    path = tmp_path / "precise.txt"
+    if legacy:
+        model.save_nep_txt(str(path), 100, 100)
+    else:
+        model.save_qnep_txt(str(path), 100, 100)
+    restored = load_qnep_txt(str(path), dtype=torch.float64)
+    for name, original in model.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], original, rtol=0, atol=1e-12)
+    assert load_qnep_txt(str(path)).q_scaler.dtype == torch.float32
+
+
 def test_two_field_l_max(inputs):
     path = inputs[0]
     path.write_text(INPUT.replace("l_max 4 2 0", "l_max 4 1"))
