@@ -50,7 +50,6 @@ def test_pes_option_boundaries(tmp_path):
     path = tmp_path / "pes.json"
     path.write_text(json.dumps(dict(enabled=True, train_only=True, alpha_ang=1)))
     assert options(path, "float32", "auto", 0, None)
-    with pytest.raises(ValueError, match="eager"):
-        options(path, "float64", "cuda", None, None)
+    assert options(path, "float64", "cuda", None, None)
     with pytest.raises(ValueError, match="random"):
         options(path, "float64", "eager", .1, None)

@@ -10,8 +10,6 @@ def options(path, dtype, accelerator, valid_ratio, valid_file):
     config = json.loads(Path(path).read_text(encoding="utf-8"))
     if not config.get("enabled", False) or (not config.get("directed_config") and not any(float(config.get("alpha_" + k, d)) != 0 for k, d in (("ang", .5), ("coop", 1.), ("proj", .5)))):
         return None
-    if accelerator == "cuda":
-        raise ValueError("PES requires eager training")
     if valid_ratio not in (None, 0) or (valid_file is None) != config.get("train_only", False):
         raise ValueError("PES requires an independent validation file or train_only=true; random splits are unsupported")
     if config.get("aux_every", 1) != 1 or config.get("groups_per_step", 1) != 1:
@@ -26,9 +24,10 @@ def options(path, dtype, accelerator, valid_ratio, valid_file):
 
 
 class Physics:
-    def __init__(self, path, config, model, store, valid, backend, steps, stage, checkpoint, native_l0):
+    def __init__(self, path, config, model, store, valid, backend, steps, stage, checkpoint, native_l0, fused=False):
         from .pes_loss import PESLoss
         self.config = config
+        self.fused = fused
         self.pes = PESLoss(path, model, store, valid, backend)
         self.directed = None
         self.step = 0
@@ -63,26 +62,57 @@ class Physics:
             self.directed.set_stage(stage == 2)
             self.pes.coefficients = dict(self.directed.base_coefficients)
 
+    def _fused_losses(self):
+        pes_selected = self.pes.draw_selection()
+        refs = self.pes.selection_refs(pes_selected)
+        force_refs = [r for g in pes_selected["proj"] for r in self.pes._refs(g)[2:]]
+        directed_selected = None
+        if self.directed:
+            directed_selected, directed_refs = self.directed.select(self.step)
+            plan = self.directed.prediction_plan(directed_selected, directed_refs)
+            for indices, need_force in plan:
+                group = [("train", i) for i in indices]
+                refs.extend(group)
+                if need_force:
+                    force_refs.extend(group)
+        energies, forces = self.pes._predict_needed(refs, force_refs)
+        losses = self.pes.losses_from_predictions(pes_selected, energies, forces)
+        directed_losses = {}
+        if directed_selected:
+            directed_losses, _ = self.directed.evaluate(directed_selected, energies, forces)
+        return losses, directed_losses
+
     def backward(self, native):
-        losses = self.pes.sample_losses()
+        directed_losses, directed_weighted = {}, {}
+        if self.fused:
+            if native.requires_grad:
+                native.backward()
+            losses, directed_losses = self._fused_losses()
+        else:
+            losses = self.pes.sample_losses()
         ramp_steps = int(self.config.get("ramp_steps", 50))
         ramp = 1.0 if self.directed or ramp_steps == 0 else min(1.0, self.step / ramp_steps)
         weighted = {k: ramp * self.pes.coefficients[k] * losses[k] for k in ("ang", "coop", "proj")}
-        total = native + sum(weighted.values())
-        if total.requires_grad:
+        total = sum(weighted.values()) if self.fused else native + sum(weighted.values())
+        if not self.fused and total.requires_grad:
             total.backward()
-        directed_losses, directed_weighted = {}, {}
         if self.directed:
-            selected, refs = self.directed.select(self.step)
-            plan = self.directed.prediction_plan(selected, refs)
-            if plan:
-                energies, forces = self.directed.predict(plan)
-                directed_losses, _ = self.directed.evaluate(selected, energies, forces)
+            if not self.fused:
+                selected, refs = self.directed.select(self.step)
+                plan = self.directed.prediction_plan(selected, refs)
+                if plan:
+                    energies, forces = self.directed.predict(plan)
+                    directed_losses, _ = self.directed.evaluate(selected, energies, forces)
+            if directed_losses:
                 factor = .1 + .9 * min(self.step / (.1 * self.directed.total_steps), 1.0)
                 directed_weighted = {k: factor * self.directed.lambdas[k] * v for k, v in directed_losses.items()}
                 active = [v for k, v in directed_weighted.items() if self.directed.lambdas[k] != 0 and v.requires_grad]
-                if active:
+                if not self.fused and active:
                     sum(active).backward()
+                if self.fused:
+                    total = total + sum(active)
+        if self.fused and total.requires_grad:
+            total.backward()
         self.pending = {"native": native.detach()}
         for prefix, values in (("pes", losses), ("pes_weighted", weighted),
                                ("directed", directed_losses), ("directed_weighted", directed_weighted)):

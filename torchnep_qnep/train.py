@@ -225,7 +225,8 @@ def train_qnep(config_file: str = "nep.in",
 
     accelerator : "auto" selects cached training on one NVIDIA GPU with
         compact neighbors, FP32 and the optional CUDA bindings (fast extra).
-        "eager" always streams batches. "cuda" requires the cached path.
+        "eager" always streams batches. With physical losses, "cuda" and
+        GPU "auto" fuse FP64 predictions. Otherwise "cuda" requires the cache.
         For qNEP, memory includes 40 * sum(natoms**2) bytes for electrostatics
         plus pair tables and batch workspace. The cache is rebuilt from the
         input at startup. Atomic sums may cause FP32 roundoff differences.
@@ -240,9 +241,7 @@ def train_qnep(config_file: str = "nep.in",
         if dtype != "float64":
             _log("PES training uses float64 precision")
             dtype = "float64"
-        accelerator = "eager"
-        if pes_options.get("fuse_batches", False):
-            _log("PES fuse_batches requested; using equivalent unfused eager evaluation")
+
     os.makedirs(output_dir, exist_ok=True)
     t_start = time.time()
 
@@ -278,6 +277,9 @@ def train_qnep(config_file: str = "nep.in",
         raise ValueError(f"Unknown accelerator: {accelerator}")
     if accelerator == "cuda" and dev.type != "cuda":
         raise ValueError("--accelerator cuda requires an NVIDIA GPU")
+    physics_cuda = pes_options is not None and dev.type == "cuda" and accelerator != "eager"
+    if physics_cuda:
+        _log("PES CUDA: FP64 fused prediction batches")
     dt = torch.float64 if dtype == "float64" else torch.float32
     # gpumd-wpe reads only the legacy qnep2 layout, so a qnep2 run is almost
     # always destined for it; qnep3 has no exact legacy form (self-energy).
@@ -378,6 +380,7 @@ def train_qnep(config_file: str = "nep.in",
     if resumed and "signature" in ck and ck["signature"] != signature:
         raise ValueError("restart requires the same dataset, split, model and element order")
     model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
+    model.physics_fp64_cached_derivatives = physics_cuda
     start_epoch = 0
     if resumed:
         start_epoch = int(ck.get("epoch", 0))
@@ -417,7 +420,7 @@ def train_qnep(config_file: str = "nep.in",
     batch_s1 = min(s1["batch"], n_train)
     batch_s2 = min(s2["batch"], n_train)
     compilation = None
-    if accelerator == "cuda" or (accelerator == "auto" and dev.type == "cuda" and backend == "auto"):
+    if pes_options is None and (accelerator == "cuda" or (accelerator == "auto" and dev.type == "cuda" and backend == "auto")):
         from .fast import precompile, prepare, StepGraph, ValidationGraph, evaluate
         try:
             compilation = precompile(model, store, store_val, max(batch_s1, batch_s2))
@@ -524,7 +527,7 @@ def train_qnep(config_file: str = "nep.in",
         total_steps = stage1_epochs * math.ceil(n_train / batch_s1) + (epochs - stage1_epochs) * math.ceil(n_train / batch_s2)
         physics = Physics(pes_config, pes_options, model, store, store_val, backend,
                           total_steps, stage,
-                          ck.get("pes_state") if resumed else None, native_l0)
+                          ck.get("pes_state") if resumed else None, native_l0, fused=physics_cuda)
 
     if start_epoch >= epochs:
         _log("checkpoint already reached the requested epoch; no training performed")
@@ -758,7 +761,7 @@ def train_qnep(config_file: str = "nep.in",
         for result in pending.values():
             result.result()
     training_seconds = time.perf_counter() - training_start
-    accelerator_used = "cuda" if graph is not None else "eager"
+    accelerator_used = "cuda-physics" if physics_cuda else ("cuda" if graph is not None else "eager")
     del graph, validate
     # ---- finish ----------------------------------------------------------
     _save_model(model, output_dir, max_nn_r, max_nn_a, "nep_final.txt",

@@ -35,6 +35,19 @@ import torch.nn as nn
 
 from torchnep.model import NEPModel
 
+def _grouped_pair(basis, pi, pj, atom_types, coefficients, derivative=None):
+    types = coefficients.shape[0]
+    pair = (atom_types[pi] * types + atom_types[pj]).long()
+    counts = torch.zeros(types * types, dtype=torch.long, device=pair.device)
+    counts.scatter_add_(0, pair, torch.ones_like(pair))
+    order = pair.argsort()
+    inverse = torch.empty_like(order).scatter_(0, order, torch.arange(order.numel(), device=order.device))
+    values = basis if derivative is None else torch.stack((basis, derivative), dim=1)
+    groups = values[order].split(counts.tolist())
+    result = torch.cat([group @ coeff.T for group, coeff in zip(groups, coefficients.flatten(0, 1).unbind())])
+    result = result.index_select(0, inverse)
+    return result if derivative is None else result.unbind(1)
+
 # Coulomb constant in GPUMD's units: eV * Angstrom / e^2
 K_C_SP = 14.399645
 # Total-charge adjustment (GPUMD enforce_nep_total_charge) is a constant
@@ -474,6 +487,12 @@ class QNEPModel(NEPModel):
         device = self.q_scaler.device
         N = batch["N"]
 
+        use_grouped_pairs = (getattr(self, "physics_fp64_cached_derivatives", False)
+                             and device.type == "cuda" and dtype == torch.float64
+                             and backend == "mulsum" and self.num_types <= 3)
+        use_derivative_cache = (getattr(self, "physics_fp64_cached_derivatives", False)
+                                and need_forces and backend == "mulsum" and dtype == torch.float64)
+        gnp_rad = gnp_ang = None
         with torch.enable_grad():
             out = ops.compute_descriptors_cached(
                 batch["fk_rad"], batch["fk_ang"], batch["blm"],
@@ -485,11 +504,15 @@ class QNEPModel(NEPModel):
                 self.num_lm, self._c3b, self._c4b, self._c5b, self._c4b2,
                 dtype, device,
                 return_intermediates=bool(need_forces),
+                pair_fn=_grouped_pair if use_grouped_pairs else None,
+                derivative_bases=(batch["fkp_rad"].detach(), batch["fkp_ang"].detach()) if use_derivative_cache else None,
                 backend=backend,
                 has_q_123=self.has_q_123, has_q_233=self.has_q_233,
                 has_q_134=self.has_q_134,
             )
-            if need_forces:
+            if use_derivative_cache:
+                descriptors, s, gn_ang, gnp_rad, gnp_ang = out
+            elif need_forces:
                 descriptors, s, gn_ang = out
             else:
                 descriptors, s, gn_ang = out, None, None
@@ -556,6 +579,7 @@ class QNEPModel(NEPModel):
                 has_q_123=self.has_q_123, has_q_233=self.has_q_233,
                 has_q_134=self.has_q_134,
                 g_extra_ang=g_zbl,
+                gnp_rad_cached=gnp_rad, gnp_ang_cached=gnp_ang,
             )
 
         if self.charge_mode and forces is not None:
