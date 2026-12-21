@@ -80,11 +80,13 @@ def _cached_predictions(store, outputs):
     e, q, f, v = zip(*outputs)
     na = store._nat_t.to(store.dtype)
     charge = torch.cat(q).cpu()
-    valid = torch.arange(charge.size(1))[None] < na[:, None]
+    padded = charge.ndim > 1
+    valid = torch.arange(charge.size(1))[None] < na[:, None] if padded else None
     result = dict(E_pred=(torch.cat(e).cpu()/na).numpy(),
                   E_ref=(store._energy_t/na).numpy(),
-                  F_pred=torch.cat(f).cpu()[valid].numpy(),
-                  F_ref=store._f_all.numpy(), q=charge[valid].numpy(),
+                  F_pred=((torch.cat(f).cpu()[valid] if padded else torch.cat(f).cpu()).numpy() if store.has_forces else None),
+                  F_ref=store._f_all.numpy() if store.has_forces else None,
+                  q=(charge[valid] if padded else charge).numpy(),
                   V_pred=None, S_pred=None)
     if store.has_virial:
         both = torch.cat((torch.cat(v).cpu()[:, _VIRIAL_6],

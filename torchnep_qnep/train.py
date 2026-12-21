@@ -116,7 +116,7 @@ def _split_indices(n: int, valid_ratio: Optional[float], run_seed: int):
 @torch.no_grad()
 def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
               cfg: dict, lambdas: dict,
-              backend: str = "auto") -> Dict[str, float]:
+              backend: str = "auto", outputs=None) -> Dict[str, float]:
     """Weighted loss + unweighted RMSEs on ``indices`` (no grad)."""
     if not indices:
         return {"loss": float("nan"), "rmse_e": float("nan"),
@@ -142,15 +142,15 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
         fw = batch["weight"]
 
         de = out["Etot"] / na - batch["energy"] / na
-        se_e += float((fw * batch["energy_mask"].to(dtype) * de ** 2).sum())
-        n_e += float(batch["energy_mask"].sum())
+        se_e += (fw * batch["energy_mask"].to(dtype) * de ** 2).sum()
+        n_e += batch["energy_mask"].sum()
 
         if store.has_forces:
             df = out["forces"] - batch["forces"]
             if tw_t is not None:
                 df = df * tw_t[batch["atom_types"]].unsqueeze(-1)
-            se_f += float((fw[batch["struct_idx"]].unsqueeze(-1) * batch["force_mask"].to(dtype).unsqueeze(-1) * df ** 2).sum()) / 3.0
-            n_f += float(batch["force_mask"].sum())
+            se_f += (fw[batch["struct_idx"]].unsqueeze(-1) * batch["force_mask"].to(dtype).unsqueeze(-1) * df ** 2).sum() / 3.0
+            n_f += batch["force_mask"].sum()
 
         if store.has_virial:
             v_sys = torch.zeros(batch["num_structures"], 9, dtype=dtype,
@@ -158,17 +158,25 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
             v_sys.index_add_(0, batch["struct_idx"], out["virial"])
             dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
                   / na.unsqueeze(-1))
-            se_v += float((fw.unsqueeze(-1) * batch["virial_mask"].to(dtype).unsqueeze(-1) * dv ** 2).sum()) / 6.0
-            n_v += float(batch["virial_mask"].sum())
+            se_v += (fw.unsqueeze(-1) * batch["virial_mask"].to(dtype).unsqueeze(-1) * dv ** 2).sum() / 6.0
+            n_v += batch["virial_mask"].sum()
+
+        if outputs is not None:
+            outputs.append((out["Etot"].detach().cpu(), out["q"].detach().cpu(),
+                            out["forces"].detach().cpu() if store.has_forces else None,
+                            v_sys.cpu() if store.has_virial else None))
 
         q_tot = torch.zeros(batch["num_structures"], dtype=dtype, device=dev)
         q_tot.index_add_(0, batch["struct_idx"], out["q"])
         dq = (q_tot - batch["charge"]) / na
-        se_q += float((dq ** 2).sum())
-        n_q += float(batch["num_structures"])
-        q_mag += float(out["q"].abs().sum())
+        se_q += (dq ** 2).sum()
+        n_q += batch["num_structures"]
+        q_mag += out["q"].abs().sum()
         n_atoms += int(batch["N"])
 
+    se_e, n_e, se_f, n_f, se_v, n_v, se_q, n_q, q_mag = torch.stack(
+        [torch.as_tensor(x, device=dev, dtype=dtype) for x in
+         (se_e, n_e, se_f, n_f, se_v, n_v, se_q, n_q, q_mag)]).tolist()
     rmse_e = math.sqrt(se_e / max(n_e, 1))
     rmse_f = math.sqrt(se_f / max(n_f, 1))
     rmse_v = math.sqrt(se_v / max(n_v, 1))
@@ -587,6 +595,16 @@ def train_qnep(config_file: str = "nep.in",
     tw_t = torch.tensor(tw, dtype=dt, device=dev) if tw else None
 
     cache = val_cache = graph = validate = None
+    if ion is not None and ion.graph_ready and physics is None:
+        from .fast import StepGraph, evaluate
+        try:
+            with torch.cuda.device(dev):
+                cache = ion.native_geometry
+                graph = StepGraph(cache, batch_size, lambdas, tw_t, max_gn, optim=optim, ion=ion)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            _log(f"Using streaming ion training ({exc})")
+            model.zero_grad(set_to_none=True)
+            cache = graph = None
     if compilation is not None:
         t0 = time.perf_counter()
         try:
@@ -617,7 +635,9 @@ def train_qnep(config_file: str = "nep.in",
 
     # Serialize exports but overlap disk I/O with the next training step.
     # Bound the queue to one model per name (best and stage transition).
-    writer = ThreadPoolExecutor(max_workers=1) if graph is not None else None
+    async_export = graph is not None or physics_cuda or (
+        ion is not None and (streaming_geometry is not None or ion.native_geometry is not None))
+    writer = ThreadPoolExecutor(max_workers=1) if async_export else None
     pending = {}
     snapshots = {}
     if writer is not None:
@@ -663,7 +683,8 @@ def train_qnep(config_file: str = "nep.in",
                 # Release the previous graph before capturing the new shape.
                 graph = None
                 try:
-                    graph = StepGraph(cache, batch_size, lambdas, tw_t, max_gn, warmup=False, optim=optim)
+                    with torch.cuda.device(dev):
+                        graph = StepGraph(cache, batch_size, lambdas, tw_t, max_gn, warmup=False, optim=optim, ion=ion)
                 except RuntimeError as exc:
                     if accelerator == "cuda":
                         raise
@@ -803,7 +824,8 @@ def train_qnep(config_file: str = "nep.in",
         for result in pending.values():
             result.result()
     training_seconds = time.perf_counter() - training_start
-    accelerator_used = ("cuda-ion" if getattr(ion, "native_geometry", None) is not None else
+    accelerator_used = ("cuda-ion-graph" if graph is not None and ion is not None else
+                        "cuda-ion" if getattr(ion, "native_geometry", None) is not None else
                         "cuda-physics" if physics_cuda else
                         "cuda" if graph is not None else
                         "cuda-streaming" if streaming_geometry is not None else "eager")
@@ -818,12 +840,11 @@ def train_qnep(config_file: str = "nep.in",
     from .predict import write_parity_files
 
     def finish(split, dataset, geometry):
-        outputs = None
+        outputs = []
         if geometry is None:
             result = _evaluate(model, dataset, batch_size, list(range(dataset.n)),
-                               cfg, lambdas, backend=backend)
+                               cfg, lambdas, backend=backend, outputs=outputs)
         else:
-            outputs = []
             result = evaluate(geometry, batch_size, lambdas, tw_t, outputs=outputs)
         write_parity_files(model, dataset, output_dir, split, lambdas,
                            cached_outputs=outputs)
@@ -877,8 +898,9 @@ def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> 
         emf = batch["energy_mask"].to(store.dtype)
         fw = batch["weight"]
         de = (out["Etot"] / na - batch["energy"] / na) * emf
-        num += float((fw * de).sum())
-        den += float((fw * emf).sum())
+        num += (fw * de).sum()
+        den += (fw * emf).sum()
+    num, den = torch.stack(tuple(torch.as_tensor(x, device=store.device, dtype=store.dtype) for x in (num, den))).tolist()
     return (num, den) if return_sums else num / max(den, 1e-30)
 
 

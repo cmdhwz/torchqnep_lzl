@@ -57,6 +57,8 @@ class Physics:
         self.records = {}
         self.record_count = 0
         self.geometry = None
+        self.geometry_graph = None
+        self.geometry_graph_attempted = False
 
     def prepare_geometry(self, structures, cfg, log):
         from .data import QNEPDataStore
@@ -76,8 +78,8 @@ class Physics:
             source = self.pes.stores["train"]
             store = QNEPDataStore([structures[i].copy() for i in refs], source.device,
                                   source.dtype, cfg, neighbor_mode="compact")
-            _check_inputs(self.pes.model, store, None, min(64, len(refs)), auxiliary=True)
-            geometry = Geometry(self.pes.model, store)
+            _check_inputs(self.pes.model, store, None, min(64, len(refs)), auxiliary=True, force_only=True)
+            geometry = Geometry(self.pes.model, store, force_only=True)
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             log(f"PES CUDA auxiliary cache unavailable, using fused predictions: {exc}")
             if isinstance(exc, torch.cuda.OutOfMemoryError):
@@ -100,7 +102,35 @@ class Physics:
             refs = list(dict.fromkeys(refs + force_refs))
             ids = torch.tensor([self.geometry_indices[idx] for _, idx in refs],
                                dtype=torch.int32, device=geometry.device)
-            out = geometry.forward(ids, virial=False)
+            params = tuple(p for p in self.pes.model.parameters() if p.requires_grad)
+            if (not self.geometry_graph_attempted and params and ids.is_cuda
+                    and all(p.is_cuda and p.device == ids.device and p.dtype == torch.float32 for p in params)):
+                self.geometry_graph_attempted = True
+                capacity = (len(refs) + 7) // 8 * 8
+                sample_ids = torch.cat((ids, ids[-1:].expand(capacity - len(refs))))
+                try:
+                    def forward(graph_ids, *graph_params):
+                        result = geometry.forward(graph_ids, virial=False,
+                                                  parameters=dict(zip(params, graph_params)))
+                        return result["Etot"], result["forces"]
+                    sample_params = tuple(p.detach().requires_grad_() for p in params)
+                    with torch.cuda.device(ids.device):
+                        # Keep warm-up AccumulateGrad nodes off the capture leaves.
+                        warm = tuple(p.detach().requires_grad_() for p in params)
+                        torch.autograd.grad(sum(t.sum() for t in forward(sample_ids, *warm)), warm, allow_unused=True)
+                        graph = torch.cuda.make_graphed_callables(
+                            forward, (sample_ids, *sample_params), num_warmup_iters=0, allow_unused_input=True)
+                    self.geometry_graph = (capacity, graph)
+                except (RuntimeError, ValueError, TypeError) as exc:
+                    print(f"PES CUDA auxiliary graph unavailable; using regular geometry: {exc}", flush=True)
+                    self.geometry_graph = None
+            graph_cache = getattr(self, "geometry_graph", None)
+            if graph_cache is not None and len(refs) <= graph_cache[0]:
+                padded = torch.cat((ids, ids[-1:].expand(graph_cache[0] - len(refs))))
+                energy, force = graph_cache[1](padded, *params)
+                out = {"Etot": energy.clone(), "forces": force.clone()}
+            else:
+                out = geometry.forward(ids, virial=False)
             energies = {ref: out["Etot"][i] for i, ref in enumerate(refs)}
             positions = {ref: i for i, ref in enumerate(refs)}
             store = self.pes.stores["train"]

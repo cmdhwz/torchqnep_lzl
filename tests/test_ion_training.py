@@ -63,3 +63,20 @@ def test_ion_enabled_requires_boolean(case, tmp_path):
     ion.write_text(json.dumps({"enabled": "true"}))
     with pytest.raises(ValueError, match="boolean"):
         train_qnep(str(config), str(xyz), output_dir=str(tmp_path / "out"), ion_config=str(ion))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_ion_cuda_graph_resume_stage2_tail(case, tmp_path):
+    config, base, xyz, ion, _ = case
+    xyz.write_text("\n".join(xyz.read_text().splitlines()[:15]) + "\n")
+    base = base.replace("stage2 0", "stage2 1\nstart_stage2 1")
+    config.write_text(base + "epoch 1\n")
+    out = tmp_path / "out"
+    common = dict(device="cuda:0", run_seed=8, ion_config=str(ion), checkpoint_interval=1)
+    first = train_qnep(str(config), str(xyz), output_dir=str(out), **common)
+    assert first["accelerator"] == "cuda-ion-graph"
+    config.write_text(base + "epoch 2\n")
+    second = train_qnep(str(config), str(xyz), output_dir=str(out), restart=True, **common)
+    assert second["accelerator"] == "cuda-ion-graph"
+    checkpoint = torch.load(out / "checkpoint.pt", weights_only=False, map_location="cpu")
+    assert checkpoint["ion_step"] == 4

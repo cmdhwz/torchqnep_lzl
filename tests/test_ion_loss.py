@@ -26,6 +26,30 @@ def make_case(tmp_path, lattice, atoms, config=None):
     return obj, store, model
 
 
+def test_graph_static_tail_and_success(tmp_path):
+    from types import SimpleNamespace
+
+    atoms = [('Na', 0, 0, 0), ('O', 1, 0, 0)]
+    loss, store, _ = make_case(tmp_path, '10 0 0 0 10 0 0 0 10', atoms)
+    loss.graph_ready = True
+    loss.graph_step = torch.tensor(0)
+    loss.graph_n = torch.tensor(0., dtype=loss.dtype)
+    loss.graph_records = {}
+    loss.graph_pools = []
+    loss.graph_masks = loss.masks.reshape(1, 2, 10).to(loss.dtype)
+    loss.native_geometry = SimpleNamespace(targets={'forces': torch.zeros(1, 2, 3, dtype=loss.dtype)})
+    force = torch.tensor([[[3., 0, 0], [0, 3., 0]], [[30., 0, 0], [0, 30., 0]]], dtype=loss.dtype)
+    actual = loss.graph_loss(torch.tensor([0, 0]), torch.tensor([1, 0]), {'forces': force}, {}, 1.)
+    expected = loss.loss(np.array([0]), store.collate([0]), {'forces': force[0]}, 1.)
+    torch.testing.assert_close(actual, expected)
+    loss.graph_success(torch.tensor(False))
+    assert loss.graph_step.item() == 0
+    loss.graph_success(torch.tensor(True))
+    metrics = loss.epoch_metrics()
+    assert loss.step == 1 and metrics['static_counts'][:3] == [1, 0, 1]
+    assert loss.graph_n.item() == 0
+
+
 @pytest.mark.parametrize('lattice, oxygen', [
     ('10 0 0 0 10 0 0 0 10', (9., 0., 0.)),
     ('10 0 0 4 8 0 0 0 10', (3.6, 7.2, 0.)),
@@ -106,3 +130,22 @@ def test_response_terms_and_parameter_gradient(tmp_path):
     with torch.no_grad():
         param.flatten()[0] = original
     assert analytic == pytest.approx((values[0] - values[1]) / 2e-5, rel=3e-3, abs=1e-7)
+
+    if torch.cuda.is_available():
+        device = torch.device('cuda:0')
+        gpu_store = QNEPDataStore(training_structures(frames, cfg, 'compact'), device, torch.float32, cfg)
+        gpu_model = model.float().to(device)
+        gpu = IonLoss(tmp_path / 'ion.json', settings, frames, cfg, gpu_model, gpu_store,
+                      'auto', 'compact', use_cuda=True)
+        assert gpu.graph_ready and gpu.geometry.matrix.shape[0] == 4
+        ids = torch.tensor([0], device=device)
+        forces = torch.zeros((1, 3, 3), device=device)
+        regular = gpu.terms(np.array([0]), gpu_store.collate([0]), {'forces': forces.reshape(-1, 3)})
+        graph = gpu.graph_loss(ids, torch.ones(1, device=device), {'forces': forces}, {}, 1.)
+        param = gpu_model.fitting_nets[0].w0
+        expected = regular['sr'] + regular['lr']
+        torch.testing.assert_close(graph, expected, rtol=2e-4, atol=1e-6)
+        torch.testing.assert_close(torch.autograd.grad(graph, param)[0],
+                                   torch.autograd.grad(expected, param)[0], rtol=2e-3, atol=1e-6)
+        with pytest.raises(ValueError, match='force-only.*virial'):
+            gpu.geometry.forward(ids, virial=True)

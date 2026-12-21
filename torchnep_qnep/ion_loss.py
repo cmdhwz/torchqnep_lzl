@@ -51,6 +51,19 @@ def _mean(values, count):
     return (values * present).sum() / present.sum().clamp_min(1)
 
 
+def _static_values(error, counts, layer_weights):
+    mse = error / (3*counts.clamp_min(1))
+    layers = counts[2:].view(4, 2)
+    w = (layers > 0) * layer_weights
+    grouped = (mse[2:].view(4, 2)*w).sum(1) / w.sum(1).clamp_min(.3)
+    return _mean(mse[:2], counts[:2]), _mean(grouped, layers.sum(1))
+
+
+def _response_values(error, counts, scale):
+    mse = scale * error / (3*counts.clamp_min(1))
+    return _mean(mse[:4], counts[:4]), _mean(mse[4:], counts[4:])
+
+
 def _positive(x):
     if isinstance(x, bool) or not np.isfinite(float(x)) or float(x) <= 0:
         raise ValueError("Expected a finite positive response scale or displacement")
@@ -98,11 +111,31 @@ class IonLoss:
             if len(set(store.natoms)) == 1:
                 self.native_geometry = self._cache(store, batch_size, False)
 
+        self.graph_ready = self.native_geometry is not None and (not self.pools or self.geometry is not None)
+        if self.graph_ready:
+            self.graph_step = torch.tensor(step, device=self.device, dtype=torch.long)
+            self.graph_n = torch.zeros((), device=self.device, dtype=self.dtype)
+            self.graph_records = {}
+            if self.static:
+                self.graph_masks = self.masks.reshape(len(store.natoms), self.native_geometry.atoms, 10).to(self.dtype)
+            self.graph_pools = []
+            for pool in self.pools.values():
+                atoms = self.geometry.atoms
+                ids, hs, masks, refs = [], [], [], []
+                for idx, h, mask, ref in pool:
+                    ids.append((idx, idx + 1))
+                    hs.append(h)
+                    masks.append(torch.nn.functional.pad(mask, (0, 0, 0, atoms - len(mask))))
+                    refs.append(torch.nn.functional.pad(ref, (0, 0, 0, atoms - len(ref))))
+                self.graph_pools.append((torch.tensor(ids, device=self.device, dtype=torch.long),
+                                         torch.tensor(hs, device=self.device, dtype=self.dtype),
+                                         torch.stack(masks), torch.stack(refs)))
+
     def _cache(self, store, size, auxiliary):
         try:
             from .fast import Geometry, _check_inputs
-            _check_inputs(self.model, store, None, size, auxiliary=auxiliary)
-            return Geometry(self.model, store)
+            _check_inputs(self.model, store, None, size, auxiliary=auxiliary, force_only=auxiliary)
+            return Geometry(self.model, store, force_only=auxiliary)
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             print(f"Ion geometry cache unavailable ({exc}), using streaming batches")
             return None
@@ -206,12 +239,8 @@ class IonLoss:
             rows = torch.arange(batch["N"], device=self.device) + (starts - batch["struct_offsets"])[batch["struct_idx"]]
             mask = (self.masks.index_select(0, rows) & batch["force_mask"][:, None].bool()).to(self.dtype)
             counts = mask.sum(0)
-            mse = (mask.T @ (out["forces"] - batch["forces"]).square().sum(1)) / (3*counts.clamp_min(1))
-            values["ion"] = _mean(mse[:2], counts[:2])
-            layers = counts[2:].view(4, 2)
-            w = (layers > 0) * self.layer_weights
-            grouped = (mse[2:].view(4, 2)*w).sum(1) / w.sum(1).clamp_min(.3)
-            values["shell"] = _mean(grouped, layers.sum(1))
+            error = mask.T @ (out["forces"] - batch["forces"]).square().sum(1)
+            values["ion"], values["shell"] = _static_values(error, counts, self.layer_weights)
             self.pending["static_counts"] = counts
         if self.pools:
             selected = [pool[self.step % len(pool)] for pool in self.pools.values()]
@@ -235,9 +264,7 @@ class IonLoss:
                     ref.square().sum(1), torch.ones_like(ref[:, 0])), 1))
             err, cross, norm, counts = sum(stats).T
             self.pending.update(response_counts=counts, sse=err.detach(), cross=cross, norm=norm)
-            mse = self.scale * err / (3*counts.clamp_min(1))
-            values["sr"] = _mean(mse[:4], counts[:4])
-            values["lr"] = _mean(mse[4:], counts[4:])
+            values["sr"], values["lr"] = _response_values(err, counts, self.scale)
         return values
 
     def loss(self, indices, batch, out, lambda_f):
@@ -248,13 +275,69 @@ class IonLoss:
             self.pending["weighted_"+k] = weighted[k].detach()
         return sum(weighted.values())
 
+    def graph_loss(self, ids, active, out, parameters, lambda_f):
+        zero = out["forces"].new_zeros(())
+        values = dict.fromkeys(_TERMS, zero)
+        pending = {}
+        if self.static:
+            ix = ids.to(torch.long)
+            mask = self.graph_masks.index_select(0, ix) * active.reshape(-1, 1, 1)
+            target = self.native_geometry.targets["forces"].index_select(0, ix)
+            counts = mask.sum((0, 1))
+            error = mask.reshape(-1, 10).T @ (out["forces"] - target).square().sum(-1).reshape(-1)
+            values["ion"], values["shell"] = _static_values(error, counts, self.layer_weights)
+            pending["static_counts"] = counts
+        if self.graph_pools:
+            selected = []
+            for pool in self.graph_pools:
+                index = (self.graph_step % len(pool[0])).reshape(1)
+                selected.append(tuple(x.index_select(0, index) for x in pool))
+            response_ids = torch.cat([x[0].reshape(-1) for x in selected])
+            force = self.geometry.forward(response_ids, parameters=parameters, virial=False)["forces"]
+            h = torch.cat([x[1] for x in selected])
+            masks = torch.cat([x[2] for x in selected])
+            ref = torch.cat([x[3] for x in selected])
+            pred = (force[0::2] - force[1::2]) / (2*h[:, None, None])
+            stats = torch.stack(((pred-ref).square().sum(-1), (pred.detach()*ref).sum(-1),
+                                 ref.square().sum(-1), torch.ones_like(ref[..., 0])), dim=-1)
+            err, cross, norm, counts = masks.transpose(1, 2).bmm(stats).sum(0).T
+            pending.update(response_counts=counts, sse=err.detach(), cross=cross, norm=norm)
+            values["sr"], values["lr"] = _response_values(err, counts, self.scale)
+        weighted = {k: lambda_f*self.weights[k]*v for k, v in values.items()}
+        for k in values:
+            pending[k] = values[k].detach()
+            pending["weighted_"+k] = weighted[k].detach()
+        self.graph_pending = pending
+        for k, v in pending.items():
+            if k not in self.graph_records:
+                self.graph_records[k] = torch.zeros_like(v)
+        return sum(weighted.values())
+
+    def graph_success(self, finite):
+        self.graph_step.add_(finite.to(torch.long))
+        self.graph_n.add_(finite.to(self.dtype))
+        for k, v in self.graph_pending.items():
+            self.graph_records[k].add_(torch.where(finite, v, torch.zeros_like(v)))
+
     def success(self):
         self.step += 1
+        if self.graph_ready:
+            self.graph_step.add_(1)
         self.n += 1
         for k, v in self.pending.items():
             self.records[k] = self.records.get(k, 0) + v
 
     def epoch_metrics(self):
+        if self.graph_ready:
+            self.step = int(self.graph_step.item())
+            graph_n = int(self.graph_n.item())
+            if graph_n:
+                self.n += graph_n
+                for k, v in self.graph_records.items():
+                    self.records[k] = self.records.get(k, 0) + v.clone()
+            self.graph_n.zero_()
+            for v in self.graph_records.values():
+                v.zero_()
         data = self.records
         result = {k: float(v / self.n) for k, v in data.items() if v.ndim == 0}
         for k in ("static_counts", "response_counts"):

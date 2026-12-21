@@ -5,6 +5,38 @@ from torchnep_qnep.physics import Physics
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_auxiliary_graph_energy_and_force_gradients():
+    from types import SimpleNamespace
+    model = torch.nn.Linear(1, 1, bias=False, device="cuda")
+    class Geometry:
+        device = torch.device("cuda")
+        def forward(self, ids, virial=False, parameters=None):
+            weight = model.weight if parameters is None else parameters[model.weight]
+            value = (ids.float() + 1) * weight.reshape(())
+            return {"Etot": value, "forces": value[:, None, None] ** 2}
+    physics = Physics.__new__(Physics)
+    physics.geometry = Geometry()
+    physics.geometry_indices = {i: i for i in range(10)}
+    physics.geometry_graph = None
+    physics.geometry_graph_attempted = False
+    physics.pes = SimpleNamespace(model=model, stores={"train": SimpleNamespace(natoms=[1] * 10)})
+    for count, use_force in ((2, False), (3, True), (9, True)):
+        refs = [("train", i) for i in range(count)]
+        model.zero_grad(set_to_none=True)
+        energies, forces = physics._predict_fused(refs, refs if use_force else [])
+        loss = sum(x.square().sum() for x in energies.values())
+        if use_force:
+            loss = loss + sum(x.square().sum() for x in forces.values())
+        loss.backward()
+        actual = model.weight.grad.clone()
+        model.zero_grad(set_to_none=True)
+        value = torch.arange(1, count + 1, device="cuda") * model.weight.reshape(())
+        (value.square().sum() + (value.pow(4).sum() if use_force else 0)).backward()
+        torch.testing.assert_close(actual, model.weight.grad)
+    assert physics.geometry_graph is not None and physics.geometry_graph[0] == 8
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_dynamic_native_geometry_matches_cached(tmp_path):
     import numpy as np
     from torchnep_qnep import QNEPModel, parse_qnep_in

@@ -54,6 +54,29 @@ def frames(virial=True):
     return data
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_streaming_species_layout_uses_frame_order():
+    from torchnep_qnep.fast import Geometry, batch_runner
+
+    cfg = config(0)
+    data = frames()[:2]
+    data[1] = dict(data[0], species=list(reversed(data[0]["species"])))
+    structs = training_structures(data, cfg, "compact")
+    store = QNEPDataStore(structs, torch.device("cuda"), torch.float32, cfg, neighbor_mode="compact")
+    model = QNEPModel(cfg).cuda()
+    cached = Geometry(model, store)
+    runner = batch_runner(model, store, 2, cached)
+    indices = np.array([1, 0])
+    batch = store.collate(indices.tolist())
+    dynamic = runner.for_batch(store, indices, batch)
+    expected = cached.for_batch(store, indices, batch)
+    expected._species_layout(len(indices))
+    assert runner is not cached
+    assert not torch.equal(dynamic.type_ids[0], dynamic.type_ids[1])
+    for name in ("members", "offsets", "tiles"):
+        torch.testing.assert_close(getattr(dynamic.rad, name), getattr(expected.rad, name))
+
+
 def test_prediction_text_matches_savetxt(tmp_path):
     rng = np.random.default_rng(42)
     for shape in ((4157,), (4157, 6)):

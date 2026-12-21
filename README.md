@@ -93,6 +93,8 @@ qnep-train --config nep.in --data train.xyz --output output \
 | CPU | `--device cpu --accelerator eager` |
 | 两张 GPU，使用 DDP | `--device 0,1` |
 
+单卡 FP32 下，盐冰专项损失可随训练步一起捕获为 CUDA Graph（`cuda-ion-graph`）。BaTiS₃ 保留逐步抽样，对缓存内的辅助结构重放能量、力和反向传播图。超出图容量的辅助批次沿用原计算路径。图准备失败时沿用原训练路径。
+
 缓存加速需要单张 NVIDIA GPU、FP32、紧凑邻居表、完整的能量和力标签，以及足够的显存。每个数据集内的维里标签应全部存在或全部缺省。缓存占用会随结构数量和单帧原子数增加。首次运行包含编译和预处理时间。后续运行可复用相同硬件架构、内核源码和编译选项对应的 CUDA 二进制文件。设置环境变量 `TORCHNEP_CUDA_CACHE=0` 可关闭磁盘编译缓存。
 
 日志出现 `cached CUDA training ready` 表示已启用缓存。出现 `Using streaming training` 时，查看括号内的原因。使用多卡或双精度时请选择自动模式或流式计算。

@@ -514,7 +514,7 @@ def _geometry_ranges(store):
 
 class Geometry:
     @torch.no_grad()
-    def __init__(self, model, store, compilation=None):
+    def __init__(self, model, store, compilation=None, *, force_only=False):
         from .kernels import Kernels, _groups
 
         self.model = model
@@ -581,7 +581,7 @@ class Geometry:
         self._species_layout(store.n)
         self.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=dev)
         if model.charge_mode:
-            self._build_electro(store)
+            self._build_electro(store, force_only)
         # Cache construction uses only PyTorch and can run while NVRTC is busy.
         if compilation is not None:
             compilation.result()
@@ -648,18 +648,22 @@ class Geometry:
         result.targets = {"natoms": result.nat.float()}
         result.zbl = torch.zeros((n, a), dtype=torch.float32, device=self.device)
         result.zbl_force = result.zbl_virial = None
-        result._species_layout(n)
+        index = torch.as_tensor(indices, dtype=torch.long, device=self.device)
+        result.locations = self.locations.index_select(0, index)
+        result.rad.loc = result.locations
+        for name in ("members", "offsets", "tiles"):
+            setattr(result.rad, name, getattr(self.rad, name).index_select(0, index))
         result.angular_threads = self.angular_threads
         result.full = self.full
         return result
 
-    def _build_electro(self, store):
+    def _build_electro(self, store, force_only):
         # C_ij = K sum_k G cos(phase_i - phase_j). B has the corresponding
         # sine and 2*k factor. W multiplies C's summand by I - akf*k*k^T.
         # Group equal shapes only during setup. At replay any cells can mix.
         offsets = np.r_[0, _electro_sizes(store).cumsum()]
         self.offsets = torch.as_tensor(offsets, device=self.device, dtype=torch.int32)
-        self.matrix = self.zbl.new_zeros(10, int(offsets[-1]))
+        self.matrix = self.zbl.new_zeros(4 if force_only else 10, int(offsets[-1]))
         pos = store._pos_all.to(self.device)
         groups = {}
         for f, key in enumerate(zip(store.kids, store.natoms)):
@@ -667,10 +671,11 @@ class Geometry:
         for (kid, n), frames in groups.items():
             tab = store.ktab[store.koff[kid] : store.koff[kid + 1]]
             k, w = tab[:, :3], tab[:, 3] * K_C_SP
-            akf = 2 * self.model.ewald.alpha_factor + 2 / k.square().sum(1)
             factors = [w, *(2 * w * k.T)]
-            for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)):
-                factors.append(w * (float(i == j) - akf * k[:, i] * k[:, j]))
+            if not force_only:
+                akf = 2 * self.model.ewald.alpha_factor + 2 / k.square().sum(1)
+                for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)):
+                    factors.append(w * (float(i == j) - akf * k[:, i] * k[:, j]))
             factors = torch.stack(factors).repeat(1, 2)
             # For a fixed XOR mask every lane reads its own row and the
             # matching column in the other tile. Store the two directions
@@ -729,6 +734,8 @@ class Geometry:
     def forward(self, ids, virial=True, project=True, parameters=None):
         """One dense batch. Padded atoms carry zero charge, energy and force."""
         m = self.model
+        if virial and m.charge_mode and self.matrix.size(0) != 10:
+            raise ValueError("force-only electrostatic cache cannot compute virials")
 
         def weight(p):
             return p if parameters is None else parameters.get(p, p)
@@ -824,12 +831,12 @@ def _electro_sizes(store):
     return tiles * (tiles + 1) // 2 * 1024
 
 
-def cache_bytes(model, store, batch_size):
+def cache_bytes(model, store, batch_size, *, force_only=False):
     """Estimate resident geometry and reserve scratch for graph capture."""
     pr, pa = int(store._nrad.sum()), int(store._nang.sum())
     nr, na = model.n_max_radial + 1, model.n_max_angular + 1
     kr, ka = model.basis_size_radial + 1, model.basis_size_angular + 1
-    matrix = 10 * int(_electro_sizes(store).sum()) if model.charge_mode else 0
+    matrix = (4 if force_only else 10) * int(_electro_sizes(store).sum()) if model.charge_mode else 0
     fields = [
         pr * (6 + 2 * kr),
         store.n * int(store._nat.max()) * model.num_types * (kr + 1),
@@ -863,7 +870,7 @@ def cache_bytes(model, store, batch_size):
     return 4 * (words + scratch)
 
 
-def _check_inputs(model, store, validation, batch_size, *, auxiliary=False):
+def _check_inputs(model, store, validation, batch_size, *, auxiliary=False, force_only=False):
     if store.device.type != "cuda" or torch.version.hip or store.dtype != torch.float32:
         raise ValueError("requires NVIDIA CUDA and float32")
     if torch.are_deterministic_algorithms_enabled():
@@ -896,7 +903,7 @@ def _check_inputs(model, store, validation, batch_size, *, auxiliary=False):
         > 15
     ):
         raise ValueError("basis or channels too large for fused kernels")
-    estimate = sum(cache_bytes(model, s, min(batch_size, s.n)) for s in stores)
+    estimate = sum(cache_bytes(model, s, min(batch_size, s.n), force_only=force_only) for s in stores)
     free, _ = torch.cuda.mem_get_info(store.device)
     reusable = torch.cuda.memory_reserved(store.device) - torch.cuda.memory_allocated(store.device)
     if estimate + 768 * 2**20 > 0.9 * (free + reusable):
@@ -921,10 +928,13 @@ def batch_runner(model, store, batch_size, existing=None):
     if existing is not None:
         if existing.model is not model or existing.device != store.device or existing.atoms != a:
             raise ValueError("incompatible auxiliary CUDA geometry")
-        return existing
     result = object.__new__(Geometry)
     result.model, result.device, result.atoms = model, store.device, a
-    result.run = Kernels(store.device, model, a)
+    result.run = existing.run if existing is not None else Kernels(store.device, model, a)
+    result.type_ids = store._at_all.view(store.n, a).to(store.device, torch.int32)
+    result.mask = torch.ones((store.n, a), dtype=torch.bool, device=store.device)
+    result.rad = SimpleNamespace()
+    result._species_layout(store.n)
     result.angular_threads = ((a * (model.n_max_angular + 1) + 31) // 32) * 32 * len(_groups(model))
     result.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=store.device)
     return result
@@ -1013,8 +1023,9 @@ class StepGraph:
     Keep the optimizer's tensors and checkpoint format unchanged.
     """
 
-    def __init__(self, cache, size, lambdas, type_weight, max_norm, *, warmup=True, optim=None):
+    def __init__(self, cache, size, lambdas, type_weight, max_norm, *, warmup=True, optim=None, ion=None):
         self.cache = cache
+        self.ion = ion
         self.ids = torch.zeros(size, device=cache.device, dtype=torch.int32)
         self.active = torch.ones(size, device=cache.device, dtype=torch.float32)
         self.lambdas = lambdas
@@ -1030,11 +1041,13 @@ class StepGraph:
             self.optimizer = optim
             self.bad = self.active.new_zeros(())
             self.lr = self.active.new_tensor(optim.param_groups[0]["lr"])
+        if ion is not None and self.optimizer is None:
+            raise ValueError("ion loss requires fused AdamW")
         self.params = [p for p in cache.model.parameters() if p.requires_grad]
         # The packed loss normalizes over the active frames in each block.
         # Bound this loop and retain autograd for partially frozen models.
         supported = size <= 64 and len(self.params) == 2 + cache.model.num_types * 3
-        self.packed = PackedStep(cache, lambdas, type_weight) if supported else None
+        self.packed = PackedStep(cache, lambdas, type_weight) if supported and ion is None else None
         # The packed graph can read the entire shuffled epoch directly.
         # Reserve one extra padded row and two integers for cursor and end.
         self.order = None
@@ -1084,6 +1097,8 @@ class StepGraph:
                         self._adam(skip)
                 else:
                     self.stats, self.finite = self._step()
+                    if self.ion is not None:
+                        self.ion.graph_success(self.finite)
                     if self.optimizer is not None:
                         skip = (~self.finite).float()
                         self._adam(skip)
@@ -1140,7 +1155,7 @@ class StepGraph:
             # any preceding eager computation on the default stream.
             leaves = {p: p.detach().requires_grad_() for p in self.params}
             loss, stats = objective(
-                cache, ids, active, self.lambdas, self.type_weight, parameters=leaves
+                cache, ids, active, self.lambdas, self.type_weight, parameters=leaves, ion=self.ion
             )
             grads = torch.autograd.grad(loss, tuple(leaves.values()))
             for p, grad in zip(self.params, grads):
@@ -1264,7 +1279,7 @@ class _Errors(torch.autograd.Function):
 
 
 def objective(
-    cache, ids, active, lambdas, type_weight, training=True, outputs=None, parameters=None
+    cache, ids, active, lambdas, type_weight, training=True, outputs=None, parameters=None, ion=None
 ):
     if active.shape != ids.shape or ids.ndim != 1 or active.dtype != torch.float32:
         raise ValueError("expected one FP32 mask entry per frame")
@@ -1291,6 +1306,8 @@ def objective(
         + lambdas["lambda_v"] * (sv / ne)
         + lambdas["lambda_q"] * (sq / ne)
     )
+    if ion is not None:
+        loss = loss + ion.graph_loss(ids, active, out, parameters, lambdas["lambda_f"])
     return loss, stats.detach()
 
 
