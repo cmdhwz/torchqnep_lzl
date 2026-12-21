@@ -1,0 +1,111 @@
+"""Optional PES and directed training objectives."""
+import json
+import math
+from pathlib import Path
+
+
+def options(path, dtype, accelerator, valid_ratio, valid_file):
+    if path is None:
+        return None
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not config.get("enabled", False) or (not config.get("directed_config") and not any(float(config.get("alpha_" + k, d)) != 0 for k, d in (("ang", .5), ("coop", 1.), ("proj", .5)))):
+        return None
+    if accelerator == "cuda":
+        raise ValueError("PES requires eager training")
+    if valid_ratio not in (None, 0) or (valid_file is None) != config.get("train_only", False):
+        raise ValueError("PES requires an independent validation file or train_only=true; random splits are unsupported")
+    if config.get("aux_every", 1) != 1 or config.get("groups_per_step", 1) != 1:
+        raise ValueError("unsupported PES batching option")
+    if config.get("time_limit_seconds", 0):
+        raise ValueError("PES time_limit_seconds is unsupported; use time_budget")
+    if not config.get("auto_calibrate", True) or not config.get("freeze_coefficients", True):
+        raise ValueError("PES requires automatic calibration and frozen coefficients")
+    if config.get("calibration_weights", "stage1") not in ("stage1", "stage2"):
+        raise ValueError("invalid PES calibration_weights")
+    return config
+
+
+class Physics:
+    def __init__(self, path, config, model, store, valid, backend, steps, stage, checkpoint, native_l0):
+        from .pes_loss import PESLoss
+        self.config = config
+        self.pes = PESLoss(path, model, store, valid, backend)
+        self.directed = None
+        self.step = 0
+        if config.get("directed_config"):
+            from .directed_loss import DirectedLoss
+            directed_path = Path(path).resolve().parent / config["directed_config"]
+            self.directed = DirectedLoss(str(directed_path), self.pes, steps)
+        if checkpoint is not None:
+            self.pes.load_state_dict(checkpoint["loss"])
+            if self.pes.coefficients is None:
+                raise ValueError("PES checkpoint has no calibrated coefficients")
+            self.step = checkpoint["step"]
+            if (self.directed is None) != ("directed" not in checkpoint):
+                raise ValueError("directed configuration changed on restart")
+            if self.directed:
+                self.directed.total_steps = checkpoint["directed"]["total_steps"]
+                self.directed.load_state_dict(checkpoint["directed"])
+                self.directed.set_stage(stage == 2)
+                if self.pes.coefficients != self.directed.base_coefficients:
+                    raise ValueError("directed baseline coefficients changed on restart")
+        elif self.directed:
+            self.set_stage(stage)
+        else:
+            if not math.isfinite(native_l0) or native_l0 <= 0:
+                raise ValueError("PES calibration requires finite positive native training loss")
+            self.pes.set_coefficients(native_l0, self.pes.calibrate_components())
+        self.records = {}
+        self.record_count = 0
+
+    def set_stage(self, stage):
+        if self.directed:
+            self.directed.set_stage(stage == 2)
+            self.pes.coefficients = dict(self.directed.base_coefficients)
+
+    def backward(self, native):
+        losses = self.pes.sample_losses()
+        ramp_steps = int(self.config.get("ramp_steps", 50))
+        ramp = 1.0 if self.directed or ramp_steps == 0 else min(1.0, self.step / ramp_steps)
+        weighted = {k: ramp * self.pes.coefficients[k] * losses[k] for k in ("ang", "coop", "proj")}
+        total = native + sum(weighted.values())
+        if total.requires_grad:
+            total.backward()
+        directed_losses, directed_weighted = {}, {}
+        if self.directed:
+            selected, refs = self.directed.select(self.step)
+            plan = self.directed.prediction_plan(selected, refs)
+            if plan:
+                energies, forces = self.directed.predict(plan)
+                directed_losses, _ = self.directed.evaluate(selected, energies, forces)
+                factor = .1 + .9 * min(self.step / (.1 * self.directed.total_steps), 1.0)
+                directed_weighted = {k: factor * self.directed.lambdas[k] * v for k, v in directed_losses.items()}
+                active = [v for k, v in directed_weighted.items() if self.directed.lambdas[k] != 0 and v.requires_grad]
+                if active:
+                    sum(active).backward()
+        self.pending = {"native": native.detach()}
+        for prefix, values in (("pes", losses), ("pes_weighted", weighted),
+                               ("directed", directed_losses), ("directed_weighted", directed_weighted)):
+            self.pending.update({prefix + "_" + k: v.detach() for k, v in values.items()})
+        self.pending["total"] = (native.detach() + sum(v.detach() for v in weighted.values())
+                                 + sum(v.detach() for v in directed_weighted.values()))
+
+    def success(self):
+        self.step += 1
+        self.record_count += 1
+        for key, value in self.pending.items():
+            self.records[key] = self.records.get(key, 0) + value
+
+    def epoch_metrics(self):
+        if not self.record_count:
+            return {}
+        import torch
+        keys = list(self.records)
+        values = torch.stack([self.records[k] / self.record_count for k in keys]).tolist()
+        self.records, self.record_count = {}, 0
+        return dict(zip(keys, values))
+    def state_dict(self):
+        state = {"loss": self.pes.state_dict(), "step": self.step}
+        if self.directed:
+            state["directed"] = self.directed.state_dict()
+        return state

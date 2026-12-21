@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "gpumd-wpe; on by default for qnep2 with energy_reference 0")
     p.add_argument("--no-export-legacy", dest="export_legacy",
                    action="store_false", help="do not write legacy copies")
+    p.add_argument("--pes-config", default=None, help="optional physical loss JSON")
     p.add_argument("--predict", default=None, metavar="NEP_TXT",
                    help="skip training: predict with this model file")
     p.add_argument("--quiet", action="store_true")
@@ -70,6 +71,9 @@ def main(argv=None) -> int:
                             dtype=args.dtype, device=args.device)
         print(json.dumps(rmse, indent=2))
         return 0
+
+    if args.pes_config and ((args.device and "," in args.device) or "LOCAL_RANK" in os.environ or os.environ.get("WORLD_SIZE", "1") != "1"):
+        raise ValueError("PES training requires a single process")
 
     # Multi-GPU: "--device 0,1" re-launches this command under torchrun.
     # Under torchrun itself, LOCAL_RANK is set and we run one rank here.
@@ -99,7 +103,7 @@ def main(argv=None) -> int:
         restart=args.restart, finetune_from=args.finetune_from,
         dtype=args.dtype, neighbor_mode=args.neighbor_mode,
         checkpoint_interval=args.checkpoint_interval,
-        time_budget=args.time_budget, export_legacy=args.export_legacy)
+        time_budget=args.time_budget, export_legacy=args.export_legacy, pes_config=args.pes_config)
     return 0 if metrics else 1
 
 

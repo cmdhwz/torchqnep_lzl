@@ -154,3 +154,5 @@ run 1
 ```bash
 python -m pytest -q tests/test_nep.py tests/test_gpumd_parity.py
 ```
+
+可选物理损失：用 `--pes-config pes_loss.json`（Python 接口 `pes_config=...`）启用 PES 和配置中的 directed 项。启用时自动使用 float64 与单进程 eager；不支持 DDP、显式 `--accelerator cuda` 或随机验证划分。使用独立验证集，或在 JSON 中设置 `train_only: true`；`holdout_only: true` 使用独立验证集。`fuse_batches` 配置可读取，当前按等价的非融合方式计算。PES 自动标定并在 checkpoint 保存系数、采样状态与更新步数；续训须保持配置和标定一致。每 epoch 的 `history.json` 记录物理项和加权项均值，最佳模型仍按原生 E/F/V/Q 损失选择。

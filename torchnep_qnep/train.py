@@ -200,6 +200,7 @@ def train_qnep(config_file: str = "nep.in",
                energy_key: str = "energy",
                export_legacy: Optional[bool] = None,
                accelerator: str = "auto",
+               pes_config: Optional[str] = None,
                **overrides) -> dict:
     """Train NEP4, qNEP2 or qNEP3 with TorchNEP.
 
@@ -233,6 +234,15 @@ def train_qnep(config_file: str = "nep.in",
     ``training_seconds`` includes validation and model writes inside the
     loop. ``wall_seconds`` also includes setup and the final predictions.
     """
+    from .physics import options as physics_options
+    pes_options = physics_options(pes_config, dtype, accelerator, valid_ratio, valid_file)
+    if pes_options is not None:
+        if dtype != "float64":
+            _log("PES training uses float64 precision")
+            dtype = "float64"
+        accelerator = "eager"
+        if pes_options.get("fuse_batches", False):
+            _log("PES fuse_batches requested; using equivalent unfused eager evaluation")
     os.makedirs(output_dir, exist_ok=True)
     t_start = time.time()
 
@@ -361,6 +371,8 @@ def train_qnep(config_file: str = "nep.in",
     # ---- model -----------------------------------------------------------
     ckpt_path = os.path.join(output_dir, "checkpoint.pt")
     resumed = ck is not None
+    if resumed and ((ck.get("pes_state") is None) != (pes_options is None)):
+        raise ValueError("cannot change PES enablement on restart")
 
     signature = _restart_signature(n_frames, valid_ratio, len(val_frames) if valid_file is not None else None, cfg)
     if resumed and "signature" in ck and ck["signature"] != signature:
@@ -458,9 +470,6 @@ def train_qnep(config_file: str = "nep.in",
              f"{int(cfg['_generation'])} optimiser steps at "
              f"{steps_per_epoch} step/epoch)")
     stage2 = bool(cfg.get("stage2"))
-    if start_epoch >= epochs:
-        _log("checkpoint already reached the requested epoch; no training performed")
-        return {"model": model.model_name, "epochs_run": start_epoch, "run_seed": run_seed}
     start2 = int(cfg.get("start_stage2") or int(0.5 * epochs)) if stage2 else epochs
     stop_lr = float(cfg.get("stop_lr", 1e-6))
     patience = int(cfg.get("scheduler_patience", 15))
@@ -500,6 +509,26 @@ def train_qnep(config_file: str = "nep.in",
         with torch.no_grad():
             model.b1.add_(b1_fit)
         _log(f"b1     : initial energy offset {model.b1.item():+.6f} eV/atom")
+
+    physics = None
+    if pes_options is not None:
+        from .physics import Physics
+        calibration_stage = pes_options.get("calibration_weights", "stage1")
+        if calibration_stage == "stage2" and not stage2:
+            raise ValueError("stage2 calibration requires stage2")
+        cal_lambdas = dict(s2 if calibration_stage == "stage2" else s1, lambda_q=lambda_q)
+        native_l0 = None
+        if not resumed and not pes_options.get("directed_config"):
+            native_l0 = _evaluate(model, store, batch_size, list(range(n_train)), cfg, cal_lambdas, backend)["loss"]
+        stage1_epochs = min(start2, epochs) if stage2 else epochs
+        total_steps = stage1_epochs * math.ceil(n_train / batch_s1) + (epochs - stage1_epochs) * math.ceil(n_train / batch_s2)
+        physics = Physics(pes_config, pes_options, model, store, store_val, backend,
+                          total_steps, stage,
+                          ck.get("pes_state") if resumed else None, native_l0)
+
+    if start_epoch >= epochs:
+        _log("checkpoint already reached the requested epoch; no training performed")
+        return {"model": model.model_name, "epochs_run": start_epoch, "run_seed": run_seed}
 
     _log("-" * 78)
     _log(f"stage 1: {start2} epochs | lr {s1['lr']:g} | batch {batch_s1} | "
@@ -580,6 +609,8 @@ def train_qnep(config_file: str = "nep.in",
         if stage2 and epoch == start2 and stage == 1:
             best, best_epoch, bad = float("inf"), -1, 0
             stage, batch_size = 2, batch_s2
+            if physics is not None:
+                physics.set_stage(stage)
             lambdas = dict(s2, lambda_q=lambda_q)
             optim = _make_optimizer(named, s2["lr"], s2["weight_decay"])
             _log(f"[epoch {epoch}] >>> stage 2: lr {s2['lr']:g}, "
@@ -612,7 +643,7 @@ def train_qnep(config_file: str = "nep.in",
             flush_snapshots()
             chunks = [order[i:i + batch_size] for i in range(0, n_train, batch_size)]
             acc, bad_steps, t_steps = _streaming_epoch(
-                model, store, chunks, optim, backend, lambdas, tw_t, max_gn)
+                model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics)
 
         if bad_steps >= n_steps:
             raise RuntimeError("all training steps had non-finite gradients")
@@ -622,7 +653,10 @@ def train_qnep(config_file: str = "nep.in",
         # One synchronisation for the whole epoch.
         with torch.no_grad():
             sums = dict(zip(acc, torch.stack(list(acc.values())).tolist()))
-            model.b1.add_(sums["b1_num"] / max(sums["b1_den"], 1e-30))
+            if physics is None:
+                model.b1.add_(sums["b1_num"] / max(sums["b1_den"], 1e-30))
+            else:
+                model.b1.add_(_solve_b1(model, store, batch_size=max(batch_size, 16)))
 
         rmse_e = math.sqrt(sums["E"] / max(sums["nE"], 1))
         rmse_f = math.sqrt(sums["F"] / max(sums["nF"], 1))
@@ -690,6 +724,8 @@ def train_qnep(config_file: str = "nep.in",
                             rmse_e=rmse_e, rmse_f=rmse_f, rmse_v=rmse_v,
                             rmse_q=rmse_q,
                             val_loss=(val["loss"] if val else None)))
+        if physics is not None:
+            history[-1]["physics"] = physics.epoch_metrics()
 
 
         # ---- LR plateau schedule ----
@@ -697,7 +733,8 @@ def train_qnep(config_file: str = "nep.in",
 
 
         if (epoch + 1) % max(1, checkpoint_interval) == 0:
-            _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2)
+            _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
+                             **({"pes_state": physics.state_dict()} if physics else {}))
 
         if (val is not None or store_val is None) and cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]):
             _log(f"[epoch {epoch + 1}] early stop after "
@@ -727,7 +764,8 @@ def train_qnep(config_file: str = "nep.in",
     _save_model(model, output_dir, max_nn_r, max_nn_a, "nep_final.txt",
                 export_legacy)
     if epochs > start_epoch:
-        _save_checkpoint(ckpt_path, model, optim, epochs, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2)
+        _save_checkpoint(ckpt_path, model, optim, epochs, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
+                             **({"pes_state": physics.state_dict()} if physics else {}))
     from .predict import write_parity_files
 
     def finish(split, dataset, geometry):
@@ -795,7 +833,7 @@ def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> 
     return (num, den) if return_sums else num / max(den, 1e-30)
 
 
-def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn):
+def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics=None):
     """Eager PyTorch path, also used when GPU geometry caching is unavailable."""
     dt, dev = store.dtype, store.device
     lambda_q = lambdas["lambda_q"]
@@ -869,7 +907,10 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
             batch["num_structures"], dtype=dt, device=dev)
 
         optim.zero_grad(set_to_none=True)
-        loss.backward()
+        if physics is None:
+            loss.backward()
+        else:
+            physics.backward(loss)
         params = [p for group in optim.param_groups for p in group["params"]]
         if max_gn > 0:
             gn = torch.nn.utils.clip_grad_norm_(params, max_gn)
@@ -887,6 +928,9 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
             bad_steps += 1
             acc = before
             continue
+
+        if physics is not None:
+            physics.success()
 
         # Shared energy bias: GPUMD fits b1 as the energy offset
         # (``report_error``: b1 += energy_shift).  Etot contains -b1, so
