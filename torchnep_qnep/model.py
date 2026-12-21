@@ -339,6 +339,7 @@ class QNEPModel(NEPModel):
 
     def __init__(self, config: dict):
         super().__init__(config)
+        self.b1.requires_grad_(False)
         charge_mode = int(config.get("charge_mode", 3))
         if charge_mode not in self.CHARGE_MODE_NAME:
             raise ValueError(
@@ -462,6 +463,7 @@ class QNEPModel(NEPModel):
         one).  Every synchronisation also waits for whatever else is on the
         card, so ``loop`` collapses whenever an MD job runs alongside.
         """
+        need_forces = need_forces or need_virial
         from torchnep import ops
         if backend == "auto":
             backend = ops.resolve_backend(
@@ -822,6 +824,59 @@ def load_qnep_txt(path: str, config: Optional[dict] = None) -> QNEPModel:
     ``config`` may be given to override architecture hyper-parameters; by
     default everything is read from the file header.
     """
+    with open(path) as f:
+        head = f.readline().split()
+    if head and head[0] == "nep4":
+        with open(path) as f:
+            f.readline()
+            rows = [f.readline().split() for _ in range(5)]
+            if ([r[0] if r else "" for r in rows] !=
+                    ["cutoff", "n_max", "basis_size", "l_max", "ANN"] or
+                    len(rows[0]) != 5 or len(rows[1]) != 3 or len(rows[2]) != 3 or
+                    not 3 <= len(rows[3]) <= 8 or len(rows[4]) != 3 or rows[4][2] != "0"):
+                raise ValueError(f"{path}: unsupported legacy NEP layout")
+            count = 0
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    value = float(line)
+                except ValueError:
+                    raise ValueError(f"{path}: invalid legacy parameter") from None
+                if not np.isfinite(value):
+                    raise ValueError(f"{path}: non-finite legacy parameter")
+                count += 1
+        cfg = {"charge_mode": 0, "num_types": int(head[1]), "type_names": head[2:]}
+        if len(cfg["type_names"]) != cfg["num_types"]:
+            raise ValueError(f"{path}: invalid element list")
+        for parts in rows:
+            key = parts[0]
+            if key == "cutoff":
+                cfg["cutoff_radial"], cfg["cutoff_angular"] = map(float, parts[1:3])
+            elif key in ("n_max", "basis_size"):
+                cfg[key + "_radial"], cfg[key + "_angular"] = map(int, parts[1:3])
+            elif key == "l_max":
+                cfg[key] = list(map(int, parts[1:]))
+                if len(cfg[key]) == 2:
+                    if cfg[key][1] not in (0, 1, 2):
+                        raise ValueError(f"{path}: invalid legacy l_max")
+                    cfg[key] = [cfg[key][0], 2 if cfg[key][1] else 0, 0]
+            elif key == "ANN":
+                cfg["neuron"] = int(parts[1])
+        if config:
+            cfg.update(config)
+        from .parse import _check_gpumd_layout
+        _check_gpumd_layout(cfg)
+        if any(int(x) <= 0 for x in rows[0][3:]):
+            raise ValueError(f"{path}: invalid neighbor limits")
+        model = QNEPModel(cfg)
+        if count != model.num_qnep_parameters() + model.dim:
+            raise ValueError(f"{path}: incorrect legacy parameter count")
+        model.load_weights_from_nep_txt(path)
+        model.config = dict(cfg)
+        return model
+    if head and head[0].startswith("nep4"):
+        raise ValueError(f"{path}: unsupported legacy model layout {head[0]}")
     fields, blocks = _read_blocks(path)
     cfg: Dict = {}
     for line in fields:

@@ -869,8 +869,8 @@ KERNEL errors(I ids, I nat, I types, F active, F tw, F fw, F energy, F forces, F
             }
         }
         float values[] = {w * de * de,
-                          (training ? w : a) * sf / 3.f,
-                          w * sv / (training ? 36.f : 6.f),
+                          w * sf / 3.f,
+                          w * sv / 6.f,
                           a * dq * dq,
                           a,
                           n * a,
@@ -891,7 +891,7 @@ KERNEL errors_grad(I ids, I nat, I types, F active, F tw, F fw, F energy, F forc
     float a = active[b], w = a * fw[r];
     for (int i = lane; i < A; i += 128) {
         float t = tw && i < n ? tw[types[r * A + i]] : 1.f;
-        float factor = (2.f / 3.f) * (training ? w : a) * grad[1] * t * t;
+        float factor = (2.f / 3.f) * w * grad[1] * t * t;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
             int p = (b * A + i) * 3 + k;
@@ -903,7 +903,7 @@ KERNEL errors_grad(I ids, I nat, I types, F active, F tw, F fw, F energy, F forc
         dq[b] = 2.f * a * grad[3] * (q[b] - charge[r]) / n / n;
     }
     if (v && lane < 9) {
-        float factor = w * grad[2] / (training ? 18.f : 3.f);
+        float factor = w * grad[2] / 3.f;
         dv[b * 9 + lane] = (lane == 2 || lane == 3 || lane == 7)
                                ? 0.f
                                : factor * (v[b * 9 + lane] - virial[r * 9 + lane]) / n / n;

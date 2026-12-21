@@ -130,7 +130,7 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
         float diff = (vr[b * 9 + k] + val - virial[f * 9 + k]) / n;
         sv = diff * diff;
         if (dv)
-            dv6[6 * b + lane] = dv[b * 9 + k] = w * (coeff[2] / ne) / 18.f * diff / n;
+            dv6[6 * b + lane] = dv[b * 9 + k] = w * (coeff[2] / ne) / 3.f * diff / n;
     }
     if (dv && (lane == 2 || lane == 3 || lane == 7))
         dv[b * 9 + lane] = 0;
@@ -145,15 +145,14 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
             float ded = 2.f * w * (coeff[0] / ne) * err / n;
             de[b] = ded;
             dq[b] = 2.f * a * (coeff[3] / ne) * delta / n;
-            atomicAdd(bias_grad, -n * ded);
         }
         sf = 0;
 #pragma unroll
         for (int j = 0; j < warps; j++)
             sf += panel[0][j];
         float values[] = {w * err * err,
-                          (de ? w : a) * sf / 3.f,
-                          w * sv / (de ? 36.f : 6.f),
+                          w * sf / 3.f,
+                          w * sv / 6.f,
                           a * delta * delta,
                           a,
                           n * a,
@@ -357,7 +356,7 @@ KERNEL pack_weights(NetworkWeights nets, F c, float *w, float *wt, float *b, flo
 // reduction per block avoids a separate scale and overflow kernel.
 KERNEL norm_parts(F grad, F carry, float *parts, int count) {
     int i = blockIdx.x * 512 + threadIdx.x;
-    float sum = i == 0 ? (*carry) * (*carry) : 0;
+    float sum = 0;
 #pragma unroll
     for (int k = 0; k < 4; k++, i += 128)
         if (i < count)
@@ -382,11 +381,10 @@ KERNEL clip_step(float *grad, float *carry, F parts, int count, float limit, flo
     if (i < count)
         grad[i] *= scale;
     if (!i) {
-        *carry *= scale;
         *skip = isfinite(norm) ? 0.f : 1.f;
         *bad += *skip;
     }
-    if (i < 11) {
+    if (i < 11 && isfinite(norm)) {
         float v = 0;
         for (int j = 0; j < batch; ++j)
             v += rows[11 * j + i];
@@ -423,7 +421,7 @@ KERNEL adam_parts(F grad, F carry, float *parts, int count, Adam state) {
     int i = blockIdx.x * 128 + threadIdx.x;
     if (i < params)
         parts[gridDim.x + i] = *state.steps[i] + 1.f;
-    float sum = i == 0 ? (*carry) * (*carry) : 0;
+    float sum = 0;
     int row = blockIdx.x * 512 + threadIdx.x;
 #pragma unroll
     for (int k = 0; k < 4; k++, row += 128)
@@ -456,11 +454,10 @@ KERNEL adam_step(float *grad, float *carry, F parts, int count, float limit, flo
         scale = 1;
     int i = blockIdx.x * 128 + lane;
     if (!i) {
-        *carry *= scale;
         if (!ok)
             *bad += 1;
     }
-    if (i < 11) {
+    if (i < 11 && ok) {
         float v = 0;
         for (int j = 0; j < batch; ++j)
             v += rows[11 * j + i];

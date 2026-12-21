@@ -15,6 +15,7 @@ adds the qNEP-specific pieces:
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
+import re
 
 import numpy as np
 import torch
@@ -52,16 +53,13 @@ def read_qnep_xyz(path: str, energy_key: str = "energy") -> List[Dict]:
 
 
 def _extract_charge(comment: str) -> float:
-    for key in ("charge=", "Charge="):
-        idx = comment.find(key)
-        if idx >= 0:
-            rest = comment[idx + len(key):].strip()
-            token = rest.split()[0].strip('"')
-            try:
-                return float(token)
-            except ValueError:
-                return 0.0
-    return 0.0
+    match = re.search(r'(?:^|\s)[Cc]harge=([^\s]*)', comment)
+    if match is None:
+        return 0.0
+    value = float(match.group(1).strip('"'))
+    if not np.isfinite(value):
+        raise ValueError("charge must be finite")
+    return value
 
 
 # ---------------------------------------------------------------------------

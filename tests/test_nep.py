@@ -9,7 +9,37 @@ import pytest
 import torch
 
 from torchnep_qnep import QNEPModel, load_qnep_txt, parse_qnep_in, predict_qnep, train_qnep
+from torchnep.model import NEPModel
 from torchnep_qnep.data import read_qnep_xyz, training_structures
+from torchnep_qnep.data import _extract_charge
+
+
+def test_charge_header_validation():
+    assert _extract_charge('net_charge=3') == 0
+    assert _extract_charge('net_charge=3 charge="-1.5"') == -1.5
+    for value in ('', 'nan', 'inf', 'bad'):
+        with pytest.raises(ValueError):
+            _extract_charge('charge=' + value)
+
+
+def test_legacy_nep_roundtrip(inputs, tmp_path):
+    cfg = parse_qnep_in(str(inputs[0]))
+    cfg["zbl"] = None
+    cfg["zbl_flexible"] = None
+    cfg["typewise_cutoff_zbl_factor"] = None
+    original = NEPModel(cfg)
+    path = tmp_path / "nep.txt"
+    original.save_nep_txt(str(path), 100, 100)
+    loaded = load_qnep_txt(str(path))
+    for name, value in original.state_dict().items():
+        torch.testing.assert_close(loaded.state_dict()[name], value)
+    assert torch.count_nonzero(loaded.energy_reference) == 0
+
+
+def test_two_field_l_max(inputs):
+    path = inputs[0]
+    path.write_text(INPUT.replace("l_max 4 2 0", "l_max 4 1"))
+    assert parse_qnep_in(str(path))["l_max"] == [4, 2, 0]
 
 INPUT = """type 2 Si O
 model nep

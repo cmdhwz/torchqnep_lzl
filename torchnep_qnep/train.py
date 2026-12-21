@@ -68,12 +68,36 @@ def _stage_overrides(config: dict) -> Tuple[dict, dict]:
     return s1, s2
 
 
+def _load_checkpoint(output_dir, restart):
+    path = os.path.join(output_dir, "checkpoint.pt")
+    return torch.load(path, map_location="cpu", weights_only=False) if restart and os.path.exists(path) else None
+
+
+def _schedule_lr(optim, cfg, stage, epoch, start2, bad, patience, factor, stop_lr):
+    patience = int(cfg.get("stage2_scheduler_patience", patience)) if stage == 2 else patience
+    factor = float(cfg.get("stage2_scheduler_factor", factor)) if stage == 2 else factor
+    step = cfg.get("lr_scheduler", "plateau") == "step"
+    due = ((epoch + 1 - (start2 if stage == 2 else 0)) % patience == 0) if step and patience > 0 else bad >= patience
+    if patience > 0 and due:
+        for group in optim.param_groups:
+            group["lr"] = max(group["lr"] * factor, stop_lr)
+        return 0
+    return bad
+
+def _restart_signature(n_frames, valid_ratio, valid_frames, cfg):
+    return (n_frames, valid_ratio, valid_frames, tuple(cfg["type_names"]), cfg["charge_mode"])
+
+
 def _split_indices(n: int, valid_ratio: Optional[float], run_seed: int):
+    if n < 1 or (valid_ratio is not None and not 0 <= valid_ratio < 1):
+        raise ValueError("invalid dataset size or validation ratio")
     if not valid_ratio:
         return list(range(n)), None
+    if n < 2:
+        raise ValueError("validation split requires at least two frames")
     rng = np.random.default_rng(run_seed)
     perm = rng.permutation(n)
-    n_val = max(1, int(round(valid_ratio * n)))
+    n_val = min(n - 1, max(1, int(round(valid_ratio * n))))
     return sorted(perm[n_val:].tolist()), sorted(perm[:n_val].tolist())
 
 
@@ -109,14 +133,14 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
         fw = batch["weight"]
 
         de = out["Etot"] / na - batch["energy"] / na
-        se_e += float((fw * de ** 2).sum())
+        se_e += float((fw * batch["energy_mask"].to(dtype) * de ** 2).sum())
         n_e += float(batch["energy_mask"].sum())
 
         if store.has_forces:
             df = out["forces"] - batch["forces"]
             if tw_t is not None:
                 df = df * tw_t[batch["atom_types"]].unsqueeze(-1)
-            se_f += float((df ** 2).sum()) / 3.0
+            se_f += float((fw[batch["struct_idx"]].unsqueeze(-1) * batch["force_mask"].to(dtype).unsqueeze(-1) * df ** 2).sum()) / 3.0
             n_f += float(batch["force_mask"].sum())
 
         if store.has_virial:
@@ -125,7 +149,7 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
             v_sys.index_add_(0, batch["struct_idx"], out["virial"])
             dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
                   / na.unsqueeze(-1))
-            se_v += float((fw.unsqueeze(-1) * dv ** 2).sum()) / 6.0
+            se_v += float((fw.unsqueeze(-1) * batch["virial_mask"].to(dtype).unsqueeze(-1) * dv ** 2).sum()) / 6.0
             n_v += float(batch["virial_mask"].sum())
 
         q_tot = torch.zeros(batch["num_structures"], dtype=dtype, device=dev)
@@ -140,8 +164,8 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
     rmse_f = math.sqrt(se_f / max(n_f, 1))
     rmse_v = math.sqrt(se_v / max(n_v, 1))
     rmse_q = math.sqrt(se_q / max(n_q, 1))
-    loss = (lambdas["lambda_e"] * rmse_e + lambdas["lambda_f"] * rmse_f
-            + lambdas["lambda_v"] * rmse_v + lambdas["lambda_q"] * rmse_q)
+    loss = (lambdas["lambda_e"] * rmse_e**2 + lambdas["lambda_f"] * rmse_f**2
+            + lambdas["lambda_v"] * rmse_v**2 + lambdas["lambda_q"] * rmse_q**2)
     model.train(was_training)
     return {"loss": loss, "rmse_e": rmse_e, "rmse_f": rmse_f,
             "rmse_v": rmse_v, "rmse_q": rmse_q,
@@ -255,6 +279,9 @@ def train_qnep(config_file: str = "nep.in",
             "export_legacy needs model qnep2: the legacy layout has no "
             "self-energy term, so a qnep3 model would not mean the same "
             "thing to gpumd-wpe")
+    ck = _load_checkpoint(output_dir, restart)
+    if ck is not None:
+        run_seed = ck.get("run_seed", run_seed)
     if run_seed is None:
         run_seed = int(np.random.default_rng().integers(1, 2 ** 31 - 1))
     torch.manual_seed(run_seed)
@@ -333,10 +360,11 @@ def train_qnep(config_file: str = "nep.in",
 
     # ---- model -----------------------------------------------------------
     ckpt_path = os.path.join(output_dir, "checkpoint.pt")
-    resumed = restart and os.path.exists(ckpt_path)
-    ck = (torch.load(ckpt_path, map_location="cpu", weights_only=False)
-          if resumed else None)
+    resumed = ck is not None
 
+    signature = _restart_signature(n_frames, valid_ratio, len(val_frames) if valid_file is not None else None, cfg)
+    if resumed and "signature" in ck and ck["signature"] != signature:
+        raise ValueError("restart requires the same dataset, split, model and element order")
     model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
     start_epoch = 0
     if resumed:
@@ -399,7 +427,7 @@ def train_qnep(config_file: str = "nep.in",
     if resumed and "q_scaler" in ck:
         with torch.no_grad():
             model.q_scaler.copy_(ck["q_scaler"].to(dev, dt))
-    else:
+    elif not finetune_from:
         t0 = time.time()
         q_min, q_max = compute_q_scaler(model, store, batch_size=64,
                                         backend=backend,
@@ -430,6 +458,9 @@ def train_qnep(config_file: str = "nep.in",
              f"{int(cfg['_generation'])} optimiser steps at "
              f"{steps_per_epoch} step/epoch)")
     stage2 = bool(cfg.get("stage2"))
+    if start_epoch >= epochs:
+        _log("checkpoint already reached the requested epoch; no training performed")
+        return {"model": model.model_name, "epochs_run": start_epoch, "run_seed": run_seed}
     start2 = int(cfg.get("start_stage2") or int(0.5 * epochs)) if stage2 else epochs
     stop_lr = float(cfg.get("stop_lr", 1e-6))
     patience = int(cfg.get("scheduler_patience", 15))
@@ -454,17 +485,18 @@ def train_qnep(config_file: str = "nep.in",
                     "rmse_bec_train rmse_energy_test rmse_force_test "
                     "rmse_virial_test rmse_charge_test rmse_bec_test\n")
 
-    best, best_epoch, bad = float("inf"), -1, 0
-    stage, batch_size = 1, batch_s1
-    lambdas = dict(s1, lambda_q=lambda_q)
+    best, best_epoch, bad = (ck.get("best", float("inf")), ck.get("best_epoch", -1), ck.get("bad", 0)) if resumed else (float("inf"), -1, 0)
+    start2 = ck.get("start2", start2) if resumed else start2
+    stage = ck.get("stage", 2 if stage2 and start_epoch > start2 else 1) if resumed else 1
+    batch_size = batch_s2 if stage == 2 else batch_s1
+    lambdas = dict(s2 if stage == 2 else s1, lambda_q=lambda_q)
     history: List[dict] = []
     budget = cfg.get("time_budget")
 
     # Energy offset: solve b1 exactly on the training set before the first
     # step, so the network never sees a huge constant energy residual.
     if not resumed:
-        b1_fit = _solve_b1(model, store, batch_size=max(batch_s1, 16),
-                           n=min(len(store.natoms), 64))
+        b1_fit = _solve_b1(model, store, batch_size=max(batch_s1, 16))
         with torch.no_grad():
             model.b1.add_(b1_fit)
         _log(f"b1     : initial energy offset {model.b1.item():+.6f} eV/atom")
@@ -546,6 +578,7 @@ def train_qnep(config_file: str = "nep.in",
     training_start = time.perf_counter()
     for epoch in range(start_epoch, epochs):
         if stage2 and epoch == start2 and stage == 1:
+            best, best_epoch, bad = float("inf"), -1, 0
             stage, batch_size = 2, batch_s2
             lambdas = dict(s2, lambda_q=lambda_q)
             optim = _make_optimizer(named, s2["lr"], s2["weight_decay"])
@@ -557,7 +590,6 @@ def train_qnep(config_file: str = "nep.in",
                 # The second graph can require substantially more workspace.
                 # Release the previous graph before capturing the new shape.
                 graph = None
-                bias_grad = model.b1.grad
                 try:
                     graph = StepGraph(cache, batch_size, lambdas, tw_t, max_gn, warmup=False, optim=optim)
                 except RuntimeError as exc:
@@ -565,7 +597,6 @@ def train_qnep(config_file: str = "nep.in",
                         raise
                     _log(f"Using streaming training for stage 2 ({exc})")
                     model.zero_grad(set_to_none=True)
-                    model.b1.grad = bias_grad
                     cache = val_cache = validate = None
 
         t_epoch = time.time()
@@ -583,6 +614,8 @@ def train_qnep(config_file: str = "nep.in",
             acc, bad_steps, t_steps = _streaming_epoch(
                 model, store, chunks, optim, backend, lambdas, tw_t, max_gn)
 
+        if bad_steps >= n_steps:
+            raise RuntimeError("all training steps had non-finite gradients")
         if bad_steps:
             _log(f"[epoch {epoch + 1}] skipped {bad_steps} step(s) with "
                  f"non-finite gradients")
@@ -595,8 +628,8 @@ def train_qnep(config_file: str = "nep.in",
         rmse_f = math.sqrt(sums["F"] / max(sums["nF"], 1))
         rmse_v = math.sqrt(sums["V"] / max(sums["nV"], 1))
         rmse_q = math.sqrt(sums["Q"] / max(sums["nQ"], 1))
-        train_loss = (lambdas["lambda_e"] * rmse_e + lambdas["lambda_f"] * rmse_f
-                      + lambdas["lambda_v"] * rmse_v + lambda_q * rmse_q)
+        train_loss = (lambdas["lambda_e"] * rmse_e**2 + lambdas["lambda_f"] * rmse_f**2
+                      + lambdas["lambda_v"] * rmse_v**2 + lambda_q * rmse_q**2)
         q_mag = sums["qmag"] / max(nat_batch, 1)
 
         do_val = (store_val is not None
@@ -628,10 +661,10 @@ def train_qnep(config_file: str = "nep.in",
         with open(loss_gpumd_path, "a") as f:
             f.write(f"{epoch + 1:7d} {train_loss:11.6f} {l1:9.3e} {l2:9.3e} "
                     f"{rmse_e:10.6f} {rmse_f:10.6f} {rmse_v:10.6f} "
-                    f"{rmse_q * n_train:10.6f} {0.0:10.6f} "
+                    f"{rmse_q:10.6f} {0.0:10.6f} "
                     f"{test['rmse_e']:10.6f} {test['rmse_f']:10.6f} "
                     f"{test['rmse_v']:10.6f} "
-                    f"{((shown.get('rmse_q') or 0.0) * len(store_val.natoms) if store_val is not None else 0.0):10.6f} "
+                    f"{(shown.get('rmse_q') or 0.0):10.6f} "
                     f"{0.0:10.6f}\n")
 
         if val is not None or store_val is None:
@@ -658,19 +691,15 @@ def train_qnep(config_file: str = "nep.in",
                             rmse_q=rmse_q,
                             val_loss=(val["loss"] if val else None)))
 
-        if (epoch + 1) % max(1, checkpoint_interval) == 0:
-            _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed)
 
         # ---- LR plateau schedule ----
-        if patience > 0 and bad >= patience:
-            for g in optim.param_groups:
-                new_lr = max(g["lr"] * factor, stop_lr)
-                if new_lr < g["lr"]:
-                    _log(f"[epoch {epoch + 1}] LR -> {new_lr:.3e}")
-                g["lr"] = new_lr
-            bad = 0
+        bad = _schedule_lr(optim, cfg, stage, epoch, start2, bad, patience, factor, stop_lr)
 
-        if cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]):
+
+        if (epoch + 1) % max(1, checkpoint_interval) == 0:
+            _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2)
+
+        if (val is not None or store_val is None) and cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]):
             _log(f"[epoch {epoch + 1}] early stop after "
                  f"{epoch + 1 - best_epoch} epochs without improvement")
             epochs = epoch + 1
@@ -682,20 +711,9 @@ def train_qnep(config_file: str = "nep.in",
             per_epoch = (time.time() - t_epoch) or 1e-9
             left = budget - spent
             if left <= 1.5 * per_epoch and epoch + 1 < epochs:
-                allowed = epoch + 1 + max(0, int(left / per_epoch))
-                # Scale the stage boundary with the horizon, otherwise a
-                # budget-clamped run never reaches stage 2 (its 250th epoch
-                # would fall beyond the time we have).
-                if stage2 and stage == 1 and 0 < start2 < epochs:
-                    new_start2 = max(epoch + 1,
-                                     min(allowed, round(allowed * start2 / epochs)))
-                    _log(f"[epoch {epoch + 1}] time budget: stage-2 boundary "
-                         f"{start2} -> {new_start2}")
-                    start2 = new_start2
-                _log(f"[epoch {epoch + 1}] time budget: {left / 60:.1f} min "
-                     f"left, {per_epoch:.1f} s/epoch -> stopping at "
-                     f"epoch {allowed} (was {epochs})")
-                epochs = max(epoch + 1, allowed)
+                _log(f"[epoch {epoch + 1}] time budget reached")
+                epochs = epoch + 1
+                break
 
     if writer is not None:
         flush_snapshots()
@@ -708,7 +726,8 @@ def train_qnep(config_file: str = "nep.in",
     # ---- finish ----------------------------------------------------------
     _save_model(model, output_dir, max_nn_r, max_nn_a, "nep_final.txt",
                 export_legacy)
-    _save_checkpoint(ckpt_path, model, optim, epochs, run_seed)
+    if epochs > start_epoch:
+        _save_checkpoint(ckpt_path, model, optim, epochs, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2)
     from .predict import write_parity_files
 
     def finish(split, dataset, geometry):
@@ -752,7 +771,7 @@ def train_qnep(config_file: str = "nep.in",
 # helpers
 # ---------------------------------------------------------------------------
 @torch.no_grad()
-def _solve_b1(model, store, batch_size: int = 16, n: int = 64) -> float:
+def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> float:
     """Weighted mean per-atom energy residual with the current weights.
 
     ``Etot`` contains ``-b1`` per atom, so adding this value makes the
@@ -760,7 +779,7 @@ def _solve_b1(model, store, batch_size: int = 16, n: int = 64) -> float:
     by treating ``b1`` as the energy offset (``gpu_get_energy_shift``).
     """
     num = den = 0.0
-    for start in range(0, min(n, len(store.natoms)), batch_size):
+    for start in range(0, len(store.natoms), batch_size):
         idx = list(range(start, min(start + batch_size, len(store.natoms))))
         batch = store.collate(idx)
         out = model.compute_properties_qnep(
@@ -773,7 +792,7 @@ def _solve_b1(model, store, batch_size: int = 16, n: int = 64) -> float:
         de = (out["Etot"] / na - batch["energy"] / na) * emf
         num += float((fw * de).sum())
         den += float((fw * emf).sum())
-    return num / max(den, 1e-30)
+    return (num, den) if return_sums else num / max(den, 1e-30)
 
 
 def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn):
@@ -795,6 +814,7 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
     # ~30% of the step wall time.
     for batch in iter_collated(store, [ci.tolist() for ci in chunks]):
         t_step0 = time.time()
+        before = dict(acc)
         fw = batch["weight"]
         na = batch["natoms"].to(dt)
 
@@ -834,7 +854,7 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
             v_sys.index_add_(0, batch["struct_idx"], out["virial"])
             dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
                   / na.unsqueeze(-1)) * vmf.unsqueeze(-1)
-            sv = (fw.unsqueeze(-1) * dv ** 2).sum() / 6.0
+            sv = (fw.unsqueeze(-1) * dv ** 2).sum()
             nv = vmf.sum()
             loss = loss + lambdas["lambda_v"] * (sv / (6.0 * nv))
             acc["V"] = acc["V"] + (sv / 6.0).detach()
@@ -850,7 +870,7 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
 
         optim.zero_grad(set_to_none=True)
         loss.backward()
-        params = named_params(model)
+        params = [p for group in optim.param_groups for p in group["params"]]
         if max_gn > 0:
             gn = torch.nn.utils.clip_grad_norm_(params, max_gn)
         else:
@@ -865,6 +885,8 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
             optim.step()
         else:
             bad_steps += 1
+            acc = before
+            continue
 
         # Shared energy bias: GPUMD fits b1 as the energy offset
         # (``report_error``: b1 += energy_shift).  Etot contains -b1, so
@@ -879,6 +901,8 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
         acc["qmag"] = acc["qmag"] + out["q"].abs().sum().detach()
         t_steps += time.time() - t_step0
 
+    if bad_steps == len(chunks):
+        raise RuntimeError("all training steps had non-finite gradients")
     return acc, bad_steps, t_steps
 
 
@@ -989,10 +1013,10 @@ def _initial_model(cfg, dev, dt, ref, checkpoint, finetune_from):
     return model
 
 
-def _save_checkpoint(path, model, optim, epoch, run_seed):
+def _save_checkpoint(path, model, optim, epoch, run_seed, **state):
     torch.save({"model": model.state_dict(),
                 "zbl_settings": {"zbl": model.zbl,
                                  "typewise_cutoff_zbl_factor": getattr(model, "zbl_typewise_factor", None)},
                 "optimizer": optim.state_dict() if optim else None,
                 "epoch": epoch, "run_seed": run_seed,
-                "q_scaler": model.q_scaler.detach().cpu()}, path)
+                "q_scaler": model.q_scaler.detach().cpu(), **state}, path)

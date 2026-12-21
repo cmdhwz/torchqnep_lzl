@@ -124,12 +124,17 @@ def write_parity_files(model: QNEPModel, store, out_dir: str, split: str,
         np.savetxt(os.path.join(out_dir, f"stress_{split}.out"),
                    r["S_pred"], fmt="%.10f")
 
-    rmse = {"rmse_e": float(np.sqrt(np.mean((r["E_pred"] - r["E_ref"]) ** 2)))}
-    if r["F_pred"] is not None:
-        rmse["rmse_f"] = float(np.sqrt(np.mean((r["F_pred"] - r["F_ref"]) ** 2)))
-    if r["V_pred"] is not None:
+    rmse = {}
+    em = np.asarray(store.has_energy_flag, dtype=bool)
+    if em.any():
+        rmse["rmse_e"] = float(np.sqrt(np.mean((r["E_pred"][em] - r["E_ref"][em]) ** 2)))
+    fm = np.repeat(np.asarray(store.has_forces_flag, dtype=bool), store.natoms)
+    if r["F_pred"] is not None and fm.any():
+        rmse["rmse_f"] = float(np.sqrt(np.mean((r["F_pred"][fm] - r["F_ref"][fm]) ** 2)))
+    vm = np.asarray(store.has_virial_flag, dtype=bool)
+    if r["V_pred"] is not None and vm.any():
         # V_pred / S_pred hold [predicted | reference] side by side.
-        pred, ref = r["V_pred"][:, :6], r["V_pred"][:, 6:]
+        pred, ref = r["V_pred"][vm, :6], r["V_pred"][vm, 6:]
         rmse["rmse_v"] = float(np.sqrt(np.mean((pred - ref) ** 2)))
     return rmse
 

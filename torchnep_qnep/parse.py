@@ -119,7 +119,9 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
                 elif key == "lambda_q":
                     extras["lambda_q"] = float(parts[1])
                 elif key == "flip_charge":
-                    extras["flip_charge"] = int(parts[1]) != 0
+                    if len(parts) != 2 or parts[1] != "0":
+                        raise ValueError("flip_charge is unsupported; use 0")
+                    extras["flip_charge"] = False
                 elif key == "type_weight":
                     extras["type_weight"] = [float(x) for x in parts[1:]]
                 elif key == "stage2_batch":
@@ -165,6 +167,8 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
         os.unlink(tmp)
 
     config.update(extras)
+    if len(config["l_max"]) == 2 and config["l_max"][1] in (0, 1, 2):
+        config["l_max"] = [config["l_max"][0], 2 if config["l_max"][1] else 0, 0]
 
     # ---- defaults --------------------------------------------------------
     _configure_zbl(config, zbl_options, path)

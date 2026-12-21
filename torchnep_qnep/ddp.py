@@ -162,6 +162,10 @@ def train_qnep_ddp(config_file: str = "nep.in",
                                 device_id=dev if dev.type == "cuda" else None)
     dt = torch.float64 if dtype == "float64" else torch.float32
 
+    from .train import _load_checkpoint
+    ck = _load_checkpoint(output_dir, restart)
+    if ck is not None:
+        run_seed = ck.get("run_seed", run_seed)
     if run_seed is None:
         box = [int(np.random.default_rng().integers(1, 2 ** 31 - 1))]
         dist.broadcast_object_list(box, src=0)
@@ -254,8 +258,11 @@ def train_qnep_ddp(config_file: str = "nep.in",
     # ---- model -----------------------------------------------------------
     from .train import _initial_model, _save_checkpoint
     ckpt_path = os.path.join(output_dir, "checkpoint.pt")
-    resumed = restart and os.path.exists(ckpt_path)
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False) if resumed else None
+    resumed = ck is not None
+    from .train import _restart_signature
+    signature = _restart_signature(n_frames, valid_ratio, len(val_frames) if valid_file is not None else None, cfg)
+    if resumed and "signature" in ck and ck["signature"] != signature:
+        raise ValueError("restart requires the same dataset, split, model and element order")
     model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
     start_epoch = int(ck.get("epoch", 0)) if resumed else 0
     # Every rank must start from identical weights.
@@ -268,7 +275,7 @@ def train_qnep_ddp(config_file: str = "nep.in",
     if resumed and "q_scaler" in ck:
         with torch.no_grad():
             model.q_scaler.copy_(ck["q_scaler"].to(dev, dt))
-    else:
+    elif not finetune_from:
         q_min, q_max = _local_q_scaler(model, store, 32, backend)
         dist.all_reduce(q_min, op=dist.ReduceOp.MIN)
         dist.all_reduce(q_max, op=dist.ReduceOp.MAX)
@@ -286,10 +293,14 @@ def train_qnep_ddp(config_file: str = "nep.in",
     raw = ddp.module.model
 
     # ---- optimizer / schedule (same knobs as the single-GPU trainer) ------
-    from .train import _stage_overrides, _make_optimizer, _fmt_metrics
+    from .train import _stage_overrides, _make_optimizer, _fmt_metrics, _schedule_lr
     s1, s2 = _stage_overrides(cfg)
     stage2 = bool(cfg.get("stage2"))
     epochs = int(cfg["num_epochs"])
+    if start_epoch >= epochs:
+        dist.barrier()
+        dist.destroy_process_group()
+        return {"model": raw.model_name, "epochs_run": start_epoch, "run_seed": run_seed} if rank == 0 else None
     start2 = int(cfg.get("start_stage2") or int(0.5 * epochs)) if stage2 else epochs
     # ``batch`` in nep.in is the GLOBAL batch: the same config must mean the
     # same optimisation problem on 1 or N GPUs.  Each rank therefore takes
@@ -312,9 +323,11 @@ def train_qnep_ddp(config_file: str = "nep.in",
     interval = max(1, int(cfg.get("output_interval", 1)))
     budget = cfg.get("time_budget")
 
-    stage, batch_size = 1, batch_s1
-    lambdas = dict(s1, lambda_q=lambda_q)
-    best, best_epoch, bad = float("inf"), -1, 0
+    start2 = ck.get("start2", start2) if resumed else start2
+    stage = ck.get("stage", 2 if stage2 and start_epoch > start2 else 1) if resumed else 1
+    batch_size = batch_s2 if stage == 2 else batch_s1
+    lambdas = dict(s2 if stage == 2 else s1, lambda_q=lambda_q)
+    best, best_epoch, bad = (ck.get("best", float("inf")), ck.get("best_epoch", -1), ck.get("bad", 0)) if resumed else (float("inf"), -1, 0)
     loss_path = os.path.join(output_dir, "loss.out")
     loss_gpumd_path = os.path.join(output_dir, "loss_gpumd.out")
     if rank == 0 and not resumed:
@@ -331,11 +344,10 @@ def train_qnep_ddp(config_file: str = "nep.in",
     # did) leaves the network starting from b1 = 0 and costs accuracy.
     if not resumed:
         from .train import _solve_b1
-        b1_local = _solve_b1(raw, store, batch_size=max(batch_s1, 16),
-                             n=min(len(store.natoms), 64))
-        # _solve_b1 returns a mean residual; weight by the shard's atom count
-        w = torch.tensor([float(n_train_all) / max(world, 1)], dtype=dt, device=dev)
-        v = torch.tensor([b1_local], dtype=dt, device=dev) * w
+        b1_local, weight_local = _solve_b1(raw, store, batch_size=max(batch_s1, 16), return_sums=True)
+        # Combine weighted residual sums across ranks.
+        w = torch.tensor([weight_local], dtype=dt, device=dev)
+        v = torch.tensor([b1_local], dtype=dt, device=dev)
         dist.all_reduce(v)
         dist.all_reduce(w)
         with torch.no_grad():
@@ -355,6 +367,7 @@ def train_qnep_ddp(config_file: str = "nep.in",
 
     for epoch in range(start_epoch, epochs):
         if stage2 and epoch == start2 and stage == 1:
+            best, best_epoch, bad = float("inf"), -1, 0
             stage, batch_size = 2, batch_s2
             lambdas = dict(s2, lambda_q=lambda_q)
             optim = _make_optimizer(named, s2["lr"], s2["weight_decay"])
@@ -396,6 +409,7 @@ def train_qnep_ddp(config_file: str = "nep.in",
         # in every rank's step -- ~15 ms of a ~60 ms step at batch 32/2 GPUs).
         for batch in iter_collated(store, [ci.tolist() for ci in chunks]):
             t_step0 = time.time()
+            before = dict(acc)
             fw = batch["weight"]
             na = batch["natoms"].to(dt)
             out = ddp(batch, store.has_forces, store.has_virial)
@@ -452,7 +466,7 @@ def train_qnep_ddp(config_file: str = "nep.in",
                 v_sys.index_add_(0, batch["struct_idx"], out["virial"])
                 dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
                       / na.unsqueeze(-1)) * vmf.unsqueeze(-1)
-                sv = (fw.unsqueeze(-1) * dv ** 2).sum() / 6.0
+                sv = (fw.unsqueeze(-1) * dv ** 2).sum()
                 nv = vmf.sum()
                 loss = loss + lambdas["lambda_v"] * (sv / (6.0 * nv)) * _w(2, nv)
                 acc["V"] = acc["V"] + (sv / 6.0).detach()
@@ -470,14 +484,18 @@ def train_qnep_ddp(config_file: str = "nep.in",
             optim.zero_grad(set_to_none=True)
             loss.backward()
             if max_gn > 0:
-                gn = torch.nn.utils.clip_grad_norm_(named_params(raw), max_gn)
+                gn = torch.nn.utils.clip_grad_norm_([p for group in optim.param_groups for p in group["params"]], max_gn)
             else:
-                gn = torch.sqrt(sum((p.grad.norm() ** 2 for p in named_params(raw)
+                gn = torch.sqrt(sum((p.grad.norm() ** 2 for group in optim.param_groups for p in group["params"]
                                      if p.grad is not None), start=zero))
-            if torch.isfinite(gn):
+            finite = torch.isfinite(gn).to(dtype=torch.int32)
+            dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+            if finite.item():
                 optim.step()
             else:
                 bad_steps += 1
+                acc = before
+                continue
 
             if batch["has_e"]:
                 with torch.no_grad():
@@ -490,6 +508,8 @@ def train_qnep_ddp(config_file: str = "nep.in",
             n_steps += 1
             t_steps += time.time() - t_step0
 
+        if bad_steps == n_chunks:
+            raise RuntimeError("all training steps had non-finite gradients")
         # ---- epoch aggregation across ranks ----
         with torch.no_grad():
             b1_num, b1_den = acc["b1_num"].clone(), acc["b1_den"].clone()
@@ -512,12 +532,13 @@ def train_qnep_ddp(config_file: str = "nep.in",
         rmse_f = math.sqrt(sums["F"] / max(sums["nF"], 1))
         rmse_v = math.sqrt(sums["V"] / max(sums["nV"], 1))
         rmse_q = math.sqrt(sums["Q"] / max(sums["nQ"], 1))
-        train_loss = (lambdas["lambda_e"] * rmse_e + lambdas["lambda_f"] * rmse_f
-                      + lambdas["lambda_v"] * rmse_v + lambda_q * rmse_q)
+        train_loss = (lambdas["lambda_e"] * rmse_e**2 + lambdas["lambda_f"] * rmse_f**2
+                      + lambdas["lambda_v"] * rmse_v**2 + lambda_q * rmse_q**2)
         q_mag = sums["qmag"] / max(nat_all, 1)
 
         val = None
-        if val_store is not None:
+        valid_interval = max(1, int(cfg.get("valid_interval", 1)))
+        if val_store is not None and ((epoch + 1) % valid_interval == 0 or epoch + 1 == epochs):
             # Each rank scores its own shard; RMSEs cannot be averaged, so
             # reduce the error SUMS and the label counts, then take the root.
             v_acc = _val_sums(raw, val_store, batch_size, cfg, lambdas)
@@ -530,10 +551,10 @@ def train_qnep_ddp(config_file: str = "nep.in",
             rmse_f_v = math.sqrt(a["sf"] / max(a["nf"], 1))
             rmse_v_v = math.sqrt(a["sv"] / max(a["nv"], 1))
             rmse_q_v = math.sqrt(a["sq"] / max(a["nq"], 1))
-            val = {"loss": (lambdas["lambda_e"] * rmse_e_v
-                            + lambdas["lambda_f"] * rmse_f_v
-                            + lambdas["lambda_v"] * rmse_v_v
-                            + lambda_q * rmse_q_v),
+            val = {"loss": (lambdas["lambda_e"] * rmse_e_v**2
+                            + lambdas["lambda_f"] * rmse_f_v**2
+                            + lambdas["lambda_v"] * rmse_v_v**2
+                            + lambda_q * rmse_q_v**2),
                    "rmse_e": rmse_e_v, "rmse_f": rmse_f_v,
                    "rmse_v": rmse_v_v, "rmse_q": rmse_q_v,
                    "q_mag": a["qmag"] / max(a["nat"], 1)}
@@ -548,21 +569,21 @@ def train_qnep_ddp(config_file: str = "nep.in",
             with open(loss_gpumd_path, "a") as f:
                 f.write(f"{epoch + 1:7d} {train_loss:11.6f} {l1:9.3e} {l2:9.3e} "
                         f"{rmse_e:10.6f} {rmse_f:10.6f} {rmse_v:10.6f} "
-                        f"{rmse_q * n_train_all:10.6f} {0.0:10.6f} "
+                        f"{rmse_q:10.6f} {0.0:10.6f} "
                         f"{test['rmse_e']:10.6f} {test['rmse_f']:10.6f} "
-                        f"{test['rmse_v']:10.6f} {0.0:10.6f} {0.0:10.6f}\n")
-            if monitor < best:
+                        f"{test['rmse_v']:10.6f} {test.get('rmse_q', 0.0):10.6f} {0.0:10.6f}\n")
+            if (val is not None or val_store is None) and monitor < best:
                 best, best_epoch, bad = monitor, epoch + 1, 0
                 _save(raw, output_dir, max_nn_r, max_nn_a, "nep_best.txt",
                       export_legacy)
-            else:
-                bad += 1
+            elif val is not None or val_store is None:
+                bad += valid_interval if val_store is not None else 1
         else:
             # keep the best-model gate in lock-step across ranks
-            if monitor < best:
+            if (val is not None or val_store is None) and monitor < best:
                 best, best_epoch, bad = monitor, epoch + 1, 0
-            else:
-                bad += 1
+            elif val is not None or val_store is None:
+                bad += valid_interval if val_store is not None else 1
 
         if (epoch + 1) % interval == 0:
             cur = {"loss": train_loss, "rmse_e": rmse_e, "rmse_f": rmse_f,
@@ -573,23 +594,27 @@ def train_qnep_ddp(config_file: str = "nep.in",
             if val is not None:
                 _log(f"{'':18s}| val | {_fmt_metrics(val, raw.charge_mode)}", rank)
 
-        if rank == 0 and (epoch + 1) % max(1, checkpoint_interval) == 0:
-            _save_checkpoint(ckpt_path, raw, optim, epoch + 1, run_seed)
 
-        if patience > 0 and bad >= patience:
-            for g in optim.param_groups:
-                g["lr"] = max(g["lr"] * factor, stop_lr)
-            bad = 0
+        bad = _schedule_lr(optim, cfg, stage, epoch, start2, bad, patience, factor, stop_lr)
+        if rank == 0 and (epoch + 1) % max(1, checkpoint_interval) == 0:
+            _save_checkpoint(ckpt_path, raw, optim, epoch + 1, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2)
+        should_stop = bool((val is not None or val_store is None) and cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]))
         if budget:
             spent = time.time() - t_start
             per_epoch = (time.time() - t_epoch) or 1e-9
             left = budget - spent
             if left <= 1.5 * per_epoch and epoch + 1 < epochs:
-                epochs = max(epoch + 1, epoch + 1 + int(left / per_epoch))
-                _log(f"[epoch {epoch + 1}] time budget -> stop at {epochs}", rank)
+                epochs = epoch + 1
+        stop = torch.tensor(int(should_stop or epoch + 1 >= epochs), device=dev)
+        dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+        if stop.item():
+            epochs = epoch + 1
+            break
 
     metrics = None
     if rank == 0:
+        if epochs > start_epoch:
+            _save_checkpoint(ckpt_path, raw, optim, epochs, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2)
         _save(raw, output_dir, max_nn_r, max_nn_a, "nep_final.txt",
               export_legacy)
         metrics = {"model": raw.model_name, "epochs_run": epochs, "run_seed": run_seed,
@@ -627,13 +652,13 @@ def _val_sums(model, store, batch_size: int, cfg: dict, lambdas: dict) -> Dict[s
             na = batch["natoms"].to(dtype)
             fw = batch["weight"]
             de = r["Etot"] / na - batch["energy"] / na
-            out["se"] += float((fw * de ** 2).sum())
+            out["se"] += float((fw * batch["energy_mask"].to(dtype) * de ** 2).sum())
             out["ne"] += float(batch["energy_mask"].sum())
             if store.has_forces:
                 df = r["forces"] - batch["forces"]
                 if tw_t is not None:
                     df = df * tw_t[batch["atom_types"]].unsqueeze(-1)
-                out["sf"] += float((df ** 2).sum()) / 3.0
+                out["sf"] += float((fw[batch["struct_idx"]].unsqueeze(-1) * batch["force_mask"].to(dtype).unsqueeze(-1) * df ** 2).sum()) / 3.0
                 out["nf"] += float(batch["force_mask"].sum())
             if store.has_virial:
                 v_sys = torch.zeros(batch["num_structures"], 9, dtype=dtype,
@@ -641,7 +666,7 @@ def _val_sums(model, store, batch_size: int, cfg: dict, lambdas: dict) -> Dict[s
                 v_sys.index_add_(0, batch["struct_idx"], r["virial"])
                 dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
                       / na.unsqueeze(-1))
-                out["sv"] += float((fw.unsqueeze(-1) * dv ** 2).sum()) / 6.0
+                out["sv"] += float((fw.unsqueeze(-1) * batch["virial_mask"].to(dtype).unsqueeze(-1) * dv ** 2).sum()) / 6.0
                 out["nv"] += float(batch["virial_mask"].sum())
             q_tot = torch.zeros(batch["num_structures"], dtype=dtype, device=dev)
             q_tot.index_add_(0, batch["struct_idx"], r["q"])

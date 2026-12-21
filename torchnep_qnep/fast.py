@@ -969,7 +969,7 @@ class StepGraph:
         self.params = [p for p in cache.model.parameters() if p.requires_grad]
         # The packed loss normalizes over the active frames in each block.
         # Bound this loop and retain autograd for partially frozen models.
-        supported = size <= 64 and len(self.params) == 3 + cache.model.num_types * 3
+        supported = size <= 64 and len(self.params) == 2 + cache.model.num_types * 3
         self.packed = PackedStep(cache, lambdas, type_weight) if supported else None
         # The packed graph can read the entire shuffled epoch directly.
         # Reserve one extra padded row and two integers for cursor and end.
@@ -986,21 +986,15 @@ class StepGraph:
     def _capture(self, warmup):
         cache = self.cache
         self.graph = torch.cuda.CUDAGraph()
-        # b1 is solved at epoch boundaries, outside AdamW. Its gradient
-        # participates in clipping and survives optimizer.zero_grad().
-        bias = cache.model.b1
-        carry = bias.grad if bias.grad is not None else torch.zeros_like(bias)
         stream = torch.cuda.Stream(device=cache.device)
         stream.wait_stream(torch.cuda.current_stream(cache.device))
         with torch.cuda.stream(stream):
             # The first stage loads every kernel and initializes cuBLAS.
             # A change in the batch length only changes the launch grids.
             if warmup:
-                bias.grad = carry.clone()
                 self._step()
             else:
                 cache.model.zero_grad(set_to_none=True)
-            bias.grad = carry
             if self.optimizer is not None:
                 # Allocate Adam state outside capture. A skipped step changes
                 # neither the weights nor the counters, including on restart.
@@ -1073,8 +1067,7 @@ class StepGraph:
     def _step(self):
         cache, ids, active = self.cache, self.ids, self.active
         for p in self.params:
-            if p is not cache.model.b1:
-                p.grad = None
+            p.grad = None
         if self.packed is not None:
             stats = self.packed(ids, active)
         else:
@@ -1087,10 +1080,7 @@ class StepGraph:
             )
             grads = torch.autograd.grad(loss, tuple(leaves.values()))
             for p, grad in zip(self.params, grads):
-                if p is cache.model.b1:
-                    p.grad.add_(grad)
-                else:
-                    p.grad = grad.contiguous()
+                p.grad = grad.contiguous()
         if self.max_norm > 0:
             norm = torch.nn.utils.clip_grad_norm_(self.params, self.max_norm)
         else:
@@ -1150,7 +1140,7 @@ class StepGraph:
                 else:
                     bad += 1
             if not self.accumulate:
-                sums.add_(self.stats)
+                sums.add_(torch.where(self.finite, self.stats, torch.zeros_like(self.stats)))
             if used < size:
                 self.active.fill_(1)
         # Formatting models holds the GIL. Start it only after the GPU
@@ -1212,8 +1202,6 @@ class _Errors(torch.autograd.Function):
 def objective(
     cache, ids, active, lambdas, type_weight, training=True, outputs=None, parameters=None
 ):
-    # Match the trainer's loss and its separate reporting convention, including
-    # the second division by six for the training virial term.
     if active.shape != ids.shape or ids.ndim != 1 or active.dtype != torch.float32:
         raise ValueError("expected one FP32 mask entry per frame")
     ids = ids.to(device=cache.device, dtype=torch.int32).contiguous()
@@ -1296,7 +1284,7 @@ def _metrics(total, lambdas):
     sums = dict(zip(STAT_NAMES, total.tolist()))
     values = {k: (sums[k] / max(1, sums["n" + k])) ** 0.5 for k in "EFVQ"}
     return dict(
-        loss=sum(lambdas["lambda_" + k.lower()] * values[k] for k in values),
+        loss=sum(lambdas["lambda_" + k.lower()] * values[k] ** 2 for k in values),
         rmse_e=values["E"],
         rmse_f=values["F"],
         rmse_v=values["V"],

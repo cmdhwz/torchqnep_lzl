@@ -190,11 +190,10 @@ def test_cached_properties_gradients_and_replay(mode, fused):
             )
         optim.param_groups[0]["lr"] = 0.0002
 
-    # Changing stages must preserve the bias gradient used in clipping.
-    carry = model.b1.grad.clone()
+    # The bias is solved outside gradient training.
     del graph
     graph = StepGraph(cache, 2, changed, tw, 0.1, warmup=False, optim=optim)
-    torch.testing.assert_close(model.b1.grad, carry)
+    assert model.b1.grad is None
     _, bad = graph.epoch([np.asarray([1, 2])], optim)
     assert not bad
     assert torch.stack([p.grad.norm() for p in params]).norm() <= 0.10001
@@ -236,7 +235,7 @@ def _check_gradients(model, store, cache, indices, dev, params, tw, weights):
     loss += 0.1 * ((q - batch["charge"]) / na).square().mean()
     if vs is not None:
         dv = (vs - batch["virial"])[:, [0, 4, 8, 1, 5, 6]] / na[:, None]
-        loss += 0.8 * (fw[:, None] * dv.square()).mean() / 6
+        loss += 0.8 * (fw[:, None] * dv.square()).mean()
     expected = torch.autograd.grad(loss, params)
 
     # Last padded frame must contribute neither statistics nor gradients.
@@ -248,12 +247,11 @@ def _check_gradients(model, store, cache, indices, dev, params, tw, weights):
         torch.testing.assert_close(grad, target, atol=2e-6, rtol=5e-5)
 
     # The packed path writes gradients directly to optimizer storage. Check
-    # every parameter including b1 before clipping or any AdamW update.
+    # every trainable parameter before clipping or any AdamW update.
     from torchnep_qnep.pipeline import PackedStep
 
     step = PackedStep(cache, weights, tw)
     model.zero_grad(set_to_none=True)
-    model.b1.grad = torch.zeros_like(model.b1)
     actual = step(padded, active)
     torch.testing.assert_close(actual, stats, rtol=2e-5, atol=1e-5)
     for param, target in zip(params, expected):
