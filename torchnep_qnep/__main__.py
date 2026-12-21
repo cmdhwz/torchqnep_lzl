@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accelerator", choices=("auto", "eager", "cuda"), default="auto",
                    help="auto tries cached FP32 training on a single NVIDIA GPU "
                         "with compact neighbors and cuda-bindings (fast extra). "
-                        "Use eager for streaming PyTorch; cuda uses FP64 fused predictions for physics loss, or requires caching otherwise.")
+                        "Use eager for streaming PyTorch; cuda uses fused predictions for physics loss, or requires caching otherwise.")
     p.add_argument("--neighbor-mode", default="compact",
                    choices=("compact", "on_the_fly"))
     p.add_argument("--checkpoint-interval", type=int, default=25)

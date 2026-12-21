@@ -226,7 +226,7 @@ def train_qnep(config_file: str = "nep.in",
     accelerator : "auto" selects cached training on one NVIDIA GPU with
         compact neighbors, FP32 and the optional CUDA bindings (fast extra).
         "eager" always streams batches. With physical losses, "cuda" and
-        GPU "auto" fuse FP64 predictions. Otherwise "cuda" requires the cache.
+        GPU "auto" fuse predictions at the selected dtype. Otherwise "cuda" requires the cache.
         For qNEP, memory includes 40 * sum(natoms**2) bytes for electrostatics
         plus pair tables and batch workspace. The cache is rebuilt from the
         input at startup. Atomic sums may cause FP32 roundoff differences.
@@ -237,11 +237,6 @@ def train_qnep(config_file: str = "nep.in",
     """
     from .physics import options as physics_options
     pes_options = physics_options(pes_config, dtype, accelerator, valid_ratio, valid_file)
-    if pes_options is not None:
-        if dtype != "float64":
-            _log("PES training uses float64 precision")
-            dtype = "float64"
-
     os.makedirs(output_dir, exist_ok=True)
     t_start = time.time()
 
@@ -279,7 +274,7 @@ def train_qnep(config_file: str = "nep.in",
         raise ValueError("--accelerator cuda requires an NVIDIA GPU")
     physics_cuda = pes_options is not None and dev.type == "cuda" and accelerator != "eager"
     if physics_cuda:
-        _log("PES CUDA: FP64 fused prediction batches")
+        _log(f"PES CUDA: {dtype} fused prediction batches")
     dt = torch.float64 if dtype == "float64" else torch.float32
     # gpumd-wpe reads only the legacy qnep2 layout, so a qnep2 run is almost
     # always destined for it; qnep3 has no exact legacy form (self-energy).
@@ -363,6 +358,8 @@ def train_qnep(config_file: str = "nep.in",
         vr, va = compute_max_neighbors(structs_val)
         max_nn_r, max_nn_a = max(max_nn_r, vr), max(max_nn_a, va)
 
+    auxiliary_structs = ([s.copy() for s in structs] if physics_cuda and dt == torch.float32
+                         and neighbor_mode == "compact" and not cfg["charge_mode"] else None)
     store = QNEPDataStore(structs, dev, dt, cfg, neighbor_mode=neighbor_mode)
     store_val = (QNEPDataStore(structs_val, dev, dt, cfg,
                                neighbor_mode=neighbor_mode) if structs_val else None)
@@ -380,7 +377,8 @@ def train_qnep(config_file: str = "nep.in",
     if resumed and "signature" in ck and ck["signature"] != signature:
         raise ValueError("restart requires the same dataset, split, model and element order")
     model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
-    model.physics_fp64_cached_derivatives = physics_cuda
+    model.physics_cached_derivatives = physics_cuda or (dev.type == "cuda" and dt == torch.float64)
+    model.physics_fp32 = pes_options is not None and dt == torch.float32
     start_epoch = 0
     if resumed:
         start_epoch = int(ck.get("epoch", 0))
@@ -429,6 +427,7 @@ def train_qnep(config_file: str = "nep.in",
                 raise
             _log(f"Using streaming training ({exc})")
 
+    requested_backend = backend
     backend = backend if backend != "auto" else (
         "mulsum" if dev.type == "cuda" else "loop")
 
@@ -528,6 +527,9 @@ def train_qnep(config_file: str = "nep.in",
         physics = Physics(pes_config, pes_options, model, store, store_val, backend,
                           total_steps, stage,
                           ck.get("pes_state") if resumed else None, native_l0, fused=physics_cuda)
+        if auxiliary_structs is not None:
+            physics.prepare_geometry(auxiliary_structs, cfg, _log)
+    auxiliary_structs = None
 
     if start_epoch >= epochs:
         _log("checkpoint already reached the requested epoch; no training performed")
@@ -576,6 +578,18 @@ def train_qnep(config_file: str = "nep.in",
             _log(f"Using streaming training ({exc})")
             model.zero_grad(set_to_none=True)
             cache = val_cache = graph = validate = None
+
+    streaming_geometry = None
+    auxiliary_geometry = getattr(physics, "geometry", None)
+    if (graph is None and dev.type == "cuda" and dt == torch.float32
+            and neighbor_mode == "compact" and requested_backend == "auto"
+            and (auxiliary_geometry is not None or (pes_options is None and accelerator == "auto"))):
+        try:
+            from .fast import batch_runner
+            streaming_geometry = batch_runner(model, store, max(batch_s1, batch_s2), auxiliary_geometry)
+            _log("streaming CUDA: dynamic fixed-size geometry")
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            _log(f"streaming CUDA geometry unavailable ({exc})")
 
     # Serialize exports but overlap disk I/O with the next training step.
     # Bound the queue to one model per name (best and stage transition).
@@ -646,7 +660,8 @@ def train_qnep(config_file: str = "nep.in",
             flush_snapshots()
             chunks = [order[i:i + batch_size] for i in range(0, n_train, batch_size)]
             acc, bad_steps, t_steps = _streaming_epoch(
-                model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics)
+                model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics,
+                streaming_geometry)
 
         if bad_steps >= n_steps:
             raise RuntimeError("all training steps had non-finite gradients")
@@ -761,7 +776,9 @@ def train_qnep(config_file: str = "nep.in",
         for result in pending.values():
             result.result()
     training_seconds = time.perf_counter() - training_start
-    accelerator_used = "cuda-physics" if physics_cuda else ("cuda" if graph is not None else "eager")
+    accelerator_used = ("cuda-physics" if physics_cuda else
+                        "cuda" if graph is not None else
+                        "cuda-streaming" if streaming_geometry is not None else "eager")
     del graph, validate
     # ---- finish ----------------------------------------------------------
     _save_model(model, output_dir, max_nn_r, max_nn_a, "nep_final.txt",
@@ -836,7 +853,8 @@ def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> 
     return (num, den) if return_sums else num / max(den, 1e-30)
 
 
-def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics=None):
+def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics=None,
+                     streaming_geometry=None):
     """Eager PyTorch path, also used when GPU geometry caching is unavailable."""
     dt, dev = store.dtype, store.device
     lambda_q = lambdas["lambda_q"]
@@ -853,16 +871,24 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
     # assembly) runs one batch ahead in a background thread, overlapping
     # with the GPU compute of the previous batch.  Collating inline cost
     # ~30% of the step wall time.
-    for batch in iter_collated(store, [ci.tolist() for ci in chunks]):
+    for ci, batch in zip(chunks, iter_collated(store, [ci.tolist() for ci in chunks])):
         t_step0 = time.time()
         before = dict(acc)
         fw = batch["weight"]
         na = batch["natoms"].to(dt)
 
-        out = model.compute_properties_qnep(
-            batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
-            batch["batch_koff"], need_forces=store.has_forces,
-            need_virial=store.has_virial, backend=backend)
+        cache = streaming_geometry
+        dynamic = cache.for_batch(store, ci, batch) if cache is not None else None
+        if dynamic is not None:
+            ids = torch.arange(len(ci), device=dev, dtype=torch.int32)
+            out = dynamic.forward(ids, virial=store.has_virial)
+            out["forces"] = out["forces"].reshape(-1, 3)
+            out["q"] = out["q"].reshape(-1)
+        else:
+            out = model.compute_properties_qnep(
+                batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
+                batch["batch_koff"], need_forces=store.has_forces,
+                need_virial=store.has_virial, backend=backend)
 
         loss = torch.zeros((), dtype=dt, device=dev)
         # ``batch["has_*"]`` are python bools computed from exactly these
@@ -890,9 +916,12 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
             acc["nF"] = acc["nF"] + nf.detach()
         if store.has_virial and batch["has_v"]:
             vmf = batch["virial_mask"].to(dt)
-            v_sys = torch.zeros(batch["num_structures"], 9, dtype=dt,
-                                device=dev)
-            v_sys.index_add_(0, batch["struct_idx"], out["virial"])
+            if dynamic is not None:
+                v_sys = out["v_sys"]
+            else:
+                v_sys = torch.zeros(batch["num_structures"], 9, dtype=dt,
+                                    device=dev)
+                v_sys.index_add_(0, batch["struct_idx"], out["virial"])
             dv = ((v_sys[:, _VIRIAL_6] - batch["virial"][:, _VIRIAL_6])
                   / na.unsqueeze(-1)) * vmf.unsqueeze(-1)
             sv = (fw.unsqueeze(-1) * dv ** 2).sum()

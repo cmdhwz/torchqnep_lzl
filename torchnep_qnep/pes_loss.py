@@ -37,6 +37,13 @@ class PESLoss:
             raise ValueError("cache_batches must be positive")
         self.model, self.backend = raw_model, backend
         self.stores = {"train": train_store, "valid": valid_store}
+        self._energy_refs = {}
+        for split, store in self.stores.items():
+            if store is not None:
+                values = getattr(store, "_energy_t", None)
+                if values is None:
+                    values = [0.0 if v is None else v for v in store.energy]
+                self._energy_refs[split] = torch.as_tensor(values, dtype=train_store.dtype, device=train_store.device)
         self.rng = random.Random(self.config.get("seed", 0))
         self.coefficients = None
         self._cache = OrderedDict()
@@ -57,8 +64,11 @@ class PESLoss:
             value = float(self.config.get(key, default))
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"Invalid {key}")
-        if self.config.get("difference_dtype", "float64") != "float64":
-            raise ValueError("difference_dtype must be float64")
+        dtype_name = {torch.float32: "float32", torch.float64: "float64"}.get(train_store.dtype)
+        if dtype_name is None or self.config.get("difference_dtype", dtype_name) != dtype_name:
+            raise ValueError("difference_dtype must match the training store dtype (float32 or float64)")
+        if valid_store is not None and valid_store.dtype != train_store.dtype:
+            raise ValueError("validation and training store dtypes must match")
         for key, default, minimum in (("ramp_steps", 50, 0), ("groups_per_step", 1, 1),
                                       ("aux_every", 1, 1), ("eval_batch_size", 4, 1),
                                       ("cache_batches", 2, 1)):
@@ -98,7 +108,7 @@ class PESLoss:
                     name = f"state_{angle}"
                     store = self.stores[g.get(name + "_split", g["split"])]
                     idx = int(g[name + "_frame_id"])
-                    ref.append(float((store.forces[idx] * d).sum()) * (1000.0 / g["n_ti"]))
+                    ref.append((torch.as_tensor(store.forces[idx], dtype=dtype) * d).sum().to(dev) * (1000.0 / g["n_ti"]))
                     templates.append(d.to(dev))
                     if self.projection_mode == "species_mean":
                         start, end = store._nat_cum[idx:idx+2]
@@ -108,7 +118,7 @@ class PESLoss:
                             raise ValueError(f"Missing Ba or S in {g['group_id']}")
                         ds = [d * mask for mask in masks]
                         species_templates.append([x.to(dev) for x in ds])
-                        species_ref.append([float((store.forces[idx] * x).sum()) * (1000.0 / g["n_ti"]) for x in ds])
+                        species_ref.append([(torch.as_tensor(store.forces[idx], dtype=dtype) * x).sum().to(dev) * (1000.0 / g["n_ti"]) for x in ds])
                 self._templates[g["group_id"]] = templates
                 self._reference_proj[g["group_id"]] = ref[0] - ref[1]
                 if self.projection_mode == "species_mean":
@@ -188,6 +198,11 @@ class PESLoss:
 
     def _predict_batch(self, split, indices, batch, need_force):
         """Predict an already collated batch and split outputs by frame."""
+        store = self.stores[split]
+        if len(indices) and store.device.type == "cuda" and store.dtype == torch.float32:
+            n = int(store.natoms[indices[0]])
+            if all(int(store.natoms[i]) == n for i in indices):
+                batch = dict(batch, _physics_fixed_natoms=n)
         out = self.model.compute_properties_qnep(
             batch, batch['ktab'], batch['ktab_off'], batch['batch_kidx'], batch['batch_koff'],
             need_forces=need_force, need_virial=False, backend=self.backend)
@@ -203,12 +218,12 @@ class PESLoss:
     def _from_predictions(self, g, energies, forces, need_force=False):
         refs = self._refs(g)
         scale = 1000.0 / g["n_ti"]
-        ep = [energies[k] * scale for k in refs]
-        et = [self.stores[split].energy[idx] * scale for split, idx in refs]
+        ep = [energies[k] for k in refs]
+        et = [self._energy_refs[split][idx] for split, idx in refs]
         def diffs(v):
             a, b, c, d = v
-            return {"uang": a-b, "g60": a-c, "g150": b-d,
-                    "coop": a-c-b+d, "rel": c-d}
+            return {"uang": (a-b)*scale, "g60": (a-c)*scale, "g150": (b-d)*scale,
+                    "coop": ((a-c)-(b-d))*scale, "rel": (c-d)*scale}
         pred, ref = diffs(ep), diffs(et)
         if need_force:
             templates = self._templates[g["group_id"]]
@@ -332,7 +347,7 @@ class PESLoss:
                     ref = self._reference_proj[g["group_id"]]
                 elif term == "ang":
                     val = (energies[r[0]] - energies[r[1]]) * scale
-                    ref = (self.stores[r[0][0]].energy[r[0][1]] - self.stores[r[1][0]].energy[r[1][1]]) * scale
+                    ref = (self._energy_refs[r[0][0]][r[0][1]] - self._energy_refs[r[1][0]][r[1][1]]) * scale
                 else:
                     pred, truth = self._from_predictions(g, energies, forces)
                     vals.append(self._term_loss(g, term, pred, truth))

@@ -2,19 +2,19 @@
 import torch
 
 
-def _fc_layout(shells, device):
+def _fc_layout(shells, device, dtype):
     atoms = [atom for shell in shells for atom in shell['atoms']]
     shell_ids = [i for i, shell in enumerate(shells) for _ in shell['atoms']]
     indices = torch.tensor(atoms, dtype=torch.long, device=device)
     ids = torch.tensor(shell_ids, dtype=torch.long, device=device)
-    membership = (torch.arange(len(shells), device=device)[:, None] == ids).double()
+    membership = (torch.arange(len(shells), device=device)[:, None] == ids).to(dtype)
     counts = membership.sum(dim=1)
-    weights = torch.tensor([shell['weight'] for shell in shells], dtype=torch.float64, device=device)
+    weights = torch.tensor([shell['weight'] for shell in shells], dtype=dtype, device=device)
     return indices, membership, counts, weights
 
 
 def _e(e, i):
-    return e[('train', i)].double()
+    return e[('train', i)]
 
 
 def _compute_term(term, groups, energies, forces, ref_e, ref_f, scales):
@@ -110,7 +110,7 @@ class DirectedLoss:
         all_ids = []
         self.reference_e, self.reference_f = {}, {}
         store = pes.stores['train']
-        device = pes.model.q_scaler.device
+        device, dtype = store.device, store.dtype
         for kind, keys in self.refs_by_kind.items():
             for group in self.groups.get(kind, []):
                 all_ids.append(group['id'])
@@ -126,11 +126,11 @@ class DirectedLoss:
                     if energy_needed:
                         if not store.has_energy_flag[i]:
                             raise ValueError('Missing directed energy label')
-                        self.reference_e['train',i] = torch.as_tensor(store.energy[i], dtype=torch.float64, device=device)
+                        self.reference_e['train',i] = torch.as_tensor(store.energy[i], dtype=dtype, device=device)
                     if force_needed:
                         if not store.has_forces_flag[i]:
                             raise ValueError('Missing directed force label')
-                        self.reference_f['train',i] = torch.as_tensor(store.forces[i], dtype=torch.float64, device=device)
+                        self.reference_f['train',i] = torch.as_tensor(store.forces[i], dtype=dtype, device=device)
         if len(set(all_ids)) != len(all_ids):
             raise ValueError('Duplicate directed group id')
         self.pools = {}
@@ -157,13 +157,13 @@ class DirectedLoss:
                         raise ValueError('Invalid FC shell')
                 for key in ('axis', 'directions', 'radial'):
                     if key in group:
-                        group[key] = torch.as_tensor(group[key], dtype=torch.float64, device=device)
+                        group[key] = torch.as_tensor(group[key], dtype=dtype, device=device)
                 group['_indices'] = {key: torch.as_tensor(group[key], dtype=torch.long, device=device)
                                      for key in ('atoms', 'chain_atoms', 'all_atoms') if key in group}
                 if kind == 'fc':
                     ref_delta = (self.reference_f['train', group['second']] -
                                  self.reference_f['train', group['first']])
-                    group['_fc_layout'] = _fc_layout(group['shells'], device)
+                    group['_fc_layout'] = _fc_layout(group['shells'], device, dtype)
                     idx, membership, counts, _ = group['_fc_layout']
                     phi = -(ref_delta.index_select(0, idx) * group['axis']).sum(-1) / group['dq']
                     group['_fc_ref'] = (phi, (membership @ phi).abs().clamp_min(self.scales['FC_shell_floor']),
@@ -172,7 +172,7 @@ class DirectedLoss:
                     valid = [i for i, present in enumerate(group['mask']) if present]
                     group['_valid_indices'] = torch.as_tensor(valid, dtype=torch.long, device=device)
                     group['_valid_count'] = len(valid)
-                    group['_valid_count_tensor'] = torch.tensor(len(valid), dtype=torch.float64, device=device)
+                    group['_valid_count_tensor'] = torch.tensor(len(valid), dtype=dtype, device=device)
                     group['_valid_radial'] = group['radial'].index_select(0, group['_valid_indices'])
                     group['_valid_tangent'] = torch.linalg.cross(group['axis'].expand_as(group['_valid_radial']), group['_valid_radial'])
             self.pools[kind] = pools
@@ -262,7 +262,7 @@ class DirectedLoss:
         def add(kind, name, value):
             if diagnostics:
                 g = selected[kind]
-                metrics[f"{kind}|{g.get('pressure_GPa')}|{g['id']}|{name}"] = value.detach().double()
+                metrics[f"{kind}|{g.get('pressure_GPa')}|{g['id']}|{name}"] = value.detach()
 
         def indices(g, key, device):
             cached = g.get('_indices', {}).get(key)
@@ -273,7 +273,7 @@ class DirectedLoss:
                     1000 * (_e(ref_e, i) - _e(ref_e, j)) / n)
 
         def force_error(g, frame, atom_key, direction):
-            p, r = forces['train', frame].double(), ref_f['train', frame].double()
+            p, r = forces['train', frame], ref_f['train', frame]
             idx = indices(g, atom_key, p.device)
             direction = torch.as_tensor(direction, dtype=p.dtype, device=p.device)
             return ((p.index_select(0, idx) - r.index_select(0, idx)) * direction).sum(-1).mean()
@@ -299,16 +299,16 @@ class DirectedLoss:
             add('collective', 'energy_loss', le); add('collective', 'force_loss', lf)
         if 'fc' in selected:
             g = selected['fc']
-            pred_diff = forces['train', g['second']].double() - forces['train', g['first']].double()
+            pred_diff = forces['train', g['second']] - forces['train', g['first']]
             axis = torch.as_tensor(g['axis'], dtype=pred_diff.dtype, device=pred_diff.device)
             layout = g.get('_fc_layout')
             if layout is None:
-                layout = _fc_layout(g['shells'], pred_diff.device)
+                layout = _fc_layout(g['shells'], pred_diff.device, pred_diff.dtype)
             idx, membership, counts, weights = layout
             pp = -(pred_diff.index_select(0, idx) * axis).sum(-1) / g['dq']
             cached_ref = g.get('_fc_ref') if diagnostics else None
             if cached_ref is None:
-                ref_diff = ref_f['train', g['second']].double() - ref_f['train', g['first']].double()
+                ref_diff = ref_f['train', g['second']] - ref_f['train', g['first']]
                 rp = -(ref_diff.index_select(0, idx) * axis).sum(-1) / g['dq']
                 shell_scale = (membership @ rp).abs().clamp_min(scales['FC_shell_floor'])
                 atom_scale = (membership @ rp.square() / counts).sqrt().clamp_min(scales['FC_atom_floor'])
@@ -340,7 +340,7 @@ class DirectedLoss:
             add('gz', 'G60_meV_per_Ti', a); add('gz', 'G150_meV_per_Ti', b); add('gz', 'delta_meV_per_Ti', a-b); add('gz', 'loss', value)
         if angular: losses['angular'] = sum(angular) / len(angular)
         if 'thermal' in selected:
-            g = selected['thermal']; pred = forces['train', g['state']].double(); ref = ref_f['train', g['state']].double()
+            g = selected['thermal']; pred = forces['train', g['state']]; ref = ref_f['train', g['state']]
             idx = indices(g, 'atoms', pred.device); d = pred.index_select(0, idx) - ref.index_select(0, idx)
             axis = torch.as_tensor(g['axis'], dtype=d.dtype, device=d.device); z = (d * axis).sum(-1)
             losses['thermal'] = (d.square().sum(-1) + z.square()).mean() / (4 * scales['sigma_T']**2)

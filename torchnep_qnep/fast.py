@@ -578,17 +578,29 @@ class Geometry:
             charge=torch.tensor(store.charge, device=dev, dtype=store.dtype),
             natoms=self.nat.float(),
         )
+        self._species_layout(store.n)
+        self.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=dev)
+        if model.charge_mode:
+            self._build_electro(store)
+        # Cache construction uses only PyTorch and can run while NVRTC is busy.
+        if compilation is not None:
+            compilation.result()
+        self.run = self.rad.run = self.ang.run = Kernels(dev, model, a)
+        self.angular_threads = ((a * self.ang.channels + 31) // 32) * 32 * len(_groups(model))
+
+    def _species_layout(self, n):
+        model, dev, a = self.model, self.device, self.atoms
         # Group rows for each species for the coefficient and network
         # gradients. A negative type marks padding in the forward kernels.
         self.locations = self.type_ids.masked_fill(~self.mask, -1)
         self.rad.loc = self.locations
         self.rad.members = self.locations.masked_fill(~self.mask, model.num_types).argsort(1).int()
-        self.rad.offsets = torch.zeros(store.n, model.num_types + 1, dtype=torch.int32, device=dev)
+        self.rad.offsets = torch.zeros(n, model.num_types + 1, dtype=torch.int32, device=dev)
         self.rad.offsets[:, 1:] = torch.stack(
             [(self.locations == i).sum(1) for i in range(model.num_types)], 1
         ).cumsum(1)
         # Pad only the tile index, never the atoms within a species.
-        self.rad.tiles = self.rad.offsets.new_zeros(store.n, a // 16 + model.num_types, 3)
+        self.rad.tiles = self.rad.offsets.new_zeros(n, a // 16 + model.num_types, 3)
         atoms = self.rad.offsets[:, 1:] - self.rad.offsets[:, :-1]
         tiles = (atoms + 15) // 16
         slot, typ = torch.where(tiles)
@@ -606,14 +618,40 @@ class Geometry:
             ),
             1,
         ).int()
-        self.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=dev)
-        if model.charge_mode:
-            self._build_electro(store)
-        # Cache construction uses only PyTorch and can run while NVRTC is busy.
-        if compilation is not None:
-            compilation.result()
-        self.run = self.rad.run = self.ang.run = Kernels(dev, model, a)
-        self.angular_threads = ((a * self.ang.channels + 31) // 32) * 32 * len(_groups(model))
+
+    @torch.no_grad()
+    def for_batch(self, store, indices, batch):
+        from types import SimpleNamespace
+
+        n, a = len(indices), self.atoms
+        if (not n or self.model.charge_mode or self.model.zbl is not None
+                or any(store.natoms[i] != a for i in indices)):
+            return None
+        subset = SimpleNamespace(n=n, _nrad=store._nrad[indices],
+                                 _nang=store._nang[indices], device=self.device)
+        if (int(subset._nrad.sum()) >= 2**31 or int(subset._nang.sum()) >= 2**31
+                or n > 65535):
+            return None
+        result = object.__new__(Geometry)
+        result.model, result.device, result.atoms = self.model, self.device, a
+        result.run = self.run
+        result.rad = _RadialGeometry(result, subset)
+        result.ang = _AngularGeometry(result, subset, self.model.n_max_angular + 1,
+                                      self.model.basis_size_angular + 1, self.model.num_lm)
+        result.rad.run = result.ang.run = self.run
+        result.rad.fill(batch, 0, n, batch["struct_offsets"])
+        result.ang.fill(batch, 0, n, batch["struct_offsets"])
+        result.types = batch["atom_types"].view(n, a)
+        result.type_ids = result.types.int()
+        result.mask = torch.ones((n, a), dtype=torch.bool, device=self.device)
+        result.nat = torch.full((n,), a, dtype=torch.int32, device=self.device)
+        result.targets = {"natoms": result.nat.float()}
+        result.zbl = torch.zeros((n, a), dtype=torch.float32, device=self.device)
+        result.zbl_force = result.zbl_virial = None
+        result._species_layout(n)
+        result.angular_threads = self.angular_threads
+        result.full = self.full
+        return result
 
     def _build_electro(self, store):
         # C_ij = K sum_k G cos(phase_i - phase_j). B has the corresponding
@@ -825,7 +863,7 @@ def cache_bytes(model, store, batch_size):
     return 4 * (words + scratch)
 
 
-def _check_inputs(model, store, validation, batch_size):
+def _check_inputs(model, store, validation, batch_size, *, auxiliary=False):
     if store.device.type != "cuda" or torch.version.hip or store.dtype != torch.float32:
         raise ValueError("requires NVIDIA CUDA and float32")
     if torch.are_deterministic_algorithms_enabled():
@@ -844,7 +882,7 @@ def _check_inputs(model, store, validation, batch_size):
     for s in stores:
         if s.neighbor_mode != "compact":
             raise ValueError("requires compact neighbors")
-        if s.n_energy != s.n or s.n_forces != s.n or s.n_virial not in (0, s.n):
+        if not auxiliary and (s.n_energy != s.n or s.n_forces != s.n or s.n_virial not in (0, s.n)):
             raise ValueError(
                 "requires full energy and force labels and uniform virial availability"
             )
@@ -864,6 +902,32 @@ def _check_inputs(model, store, validation, batch_size):
     if estimate + 768 * 2**20 > 0.9 * (free + reusable):
         raise ValueError(f"insufficient free memory for {estimate/2**30:.2f} GiB plus scratch")
     return stores
+
+
+def batch_runner(model, store, batch_size, existing=None):
+    """Prepare kernels for one worst-case fixed-size streaming batch."""
+    from types import SimpleNamespace
+    from .kernels import Kernels, _groups
+
+    if (model.charge_mode or model.zbl is not None or not store.n
+            or len(set(store.natoms)) != 1):
+        raise ValueError("streaming CUDA requires fixed-size ordinary NEP without ZBL")
+    n, a = min(batch_size, store.n), store.natoms[0]
+    worst = SimpleNamespace(n=n, _nat=np.full(n, a, dtype=np.int64),
+                            _nrad=np.full(n, int(store._nrad.max()), dtype=np.int64),
+                            _nang=np.full(n, int(store._nang.max()), dtype=np.int64),
+                            device=store.device, dtype=store.dtype, neighbor_mode=store.neighbor_mode)
+    _check_inputs(model, worst, None, n, auxiliary=True)
+    if existing is not None:
+        if existing.model is not model or existing.device != store.device or existing.atoms != a:
+            raise ValueError("incompatible auxiliary CUDA geometry")
+        return existing
+    result = object.__new__(Geometry)
+    result.model, result.device, result.atoms = model, store.device, a
+    result.run = Kernels(store.device, model, a)
+    result.angular_threads = ((a * (model.n_max_angular + 1) + 31) // 32) * 32 * len(_groups(model))
+    result.full = torch.tensor([0, 3, 5, 3, 1, 4, 5, 4, 2], device=store.device)
+    return result
 
 
 def precompile(model, store, validation, batch_size):

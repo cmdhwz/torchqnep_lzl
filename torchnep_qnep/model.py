@@ -487,11 +487,11 @@ class QNEPModel(NEPModel):
         device = self.q_scaler.device
         N = batch["N"]
 
-        use_grouped_pairs = (getattr(self, "physics_fp64_cached_derivatives", False)
-                             and device.type == "cuda" and dtype == torch.float64
+        cache_enabled = getattr(self, "physics_cached_derivatives", False)
+        use_grouped_pairs = (cache_enabled and device.type == "cuda" and dtype == torch.float64
                              and backend == "mulsum" and self.num_types <= 3)
-        use_derivative_cache = (getattr(self, "physics_fp64_cached_derivatives", False)
-                                and need_forces and backend == "mulsum" and dtype == torch.float64)
+        use_derivative_cache = (cache_enabled and device.type == "cuda" and need_forces
+                                and backend == "mulsum")
         gnp_rad = gnp_ang = None
         with torch.enable_grad():
             out = ops.compute_descriptors_cached(
@@ -596,15 +596,24 @@ class QNEPModel(NEPModel):
             n_at = batch["natoms"].to(dtype)[struct_idx].unsqueeze(-1)
             virial = virial + W_elec[struct_idx] / n_at
 
-        Etot = torch.zeros(num_structures, dtype=dtype, device=device)
-        Etot.scatter_add_(0, struct_idx, Ei_total)
+        fixed = batch.get("_physics_fixed_natoms")
+        if fixed and dtype == torch.float32 and device.type == "cuda":
+            Etot = Ei_total.view(num_structures, fixed).sum(1)
+        else:
+            Etot = torch.zeros(num_structures, dtype=dtype, device=device)
+            Etot.scatter_add_(0, struct_idx, Ei_total)
         # GPUMD: E = sum_i F_i(D_i) + sum_i energy_reference[type_i] - b1
         # (the network learns the residual; energy_reference carries the
         # per-element offset, so the two are ADDED).
         e_ref = self.energy_reference[batch["atom_types"]]
         # Sum the large per-element offsets in double precision, as in GPUMD.
-        ref_sum = e_ref.new_zeros(num_structures, dtype=torch.float64)
-        Etot = Etot + ref_sum.scatter_add_(0, struct_idx, e_ref.double()).to(dtype)
+        if fixed and dtype == torch.float32 and device.type == "cuda":
+            Etot = Etot + e_ref.view(num_structures, fixed).sum(1)
+        elif getattr(self, "physics_fp32", False):
+            Etot = Etot + e_ref.new_zeros(num_structures).scatter_add_(0, struct_idx, e_ref)
+        else:
+            ref_sum = e_ref.new_zeros(num_structures, dtype=torch.float64)
+            Etot = Etot + ref_sum.scatter_add_(0, struct_idx, e_ref.double()).to(dtype)
         Etot = Etot + E_elec
 
         return {"Ei": Ei_total, "Etot": Etot, "q": qi, "E_elec": E_elec,

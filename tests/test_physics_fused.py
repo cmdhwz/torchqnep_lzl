@@ -4,6 +4,52 @@ import torch
 from torchnep_qnep.physics import Physics
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_dynamic_native_geometry_matches_cached(tmp_path):
+    import numpy as np
+    from torchnep_qnep import QNEPModel, parse_qnep_in
+    from torchnep_qnep.data import read_qnep_xyz, training_structures, QNEPDataStore
+    from torchnep_qnep.fast import Geometry, batch_runner
+
+    config = tmp_path / "nep.in"
+    config.write_text("type 1 H\nmodel nep\nzbl off\ncutoff 3 3\nn_max 2 2\nbasis_size 2 2\nl_max 4 0 0\nneuron 4\n")
+    xyz = tmp_path / "data.xyz"
+    xyz.write_text("".join(
+        '2\nLattice="8 0 0 0 8 0 0 0 8" Properties=species:S:1:pos:R:3:forces:R:3 energy=-1 pbc="T T T"\n'
+        f'H 0 0 0 0 0 0\nH {distance} 0 0 0 0 0\n'
+        for distance in (1.2, 1.4)))
+    cfg = parse_qnep_in(config)
+    structs = training_structures(read_qnep_xyz(xyz), cfg, "compact")
+    store = QNEPDataStore(structs, torch.device("cuda"), torch.float32, cfg, neighbor_mode="compact")
+    model = QNEPModel(cfg).cuda()
+    cache = Geometry(model, store)
+    indices = np.array([1, 0])
+    batch = store.collate(indices.tolist())
+    dynamic = cache.for_batch(store, indices, batch)
+    standalone = batch_runner(model, store, 2).for_batch(store, indices, batch)
+    ids = torch.arange(2, dtype=torch.int32, device="cuda")
+    ref_ids = torch.tensor(indices, dtype=torch.int32, device="cuda")
+    results = []
+    for geometry, selected in ((dynamic, ids), (cache, ref_ids), (standalone, ids)):
+        model.zero_grad(set_to_none=True)
+        out = geometry.forward(selected, virial=True)
+        (out["Etot"].square().sum() + out["forces"].square().sum()
+         + out["v_sys"].square().sum()).backward()
+        results.append(([out[k].detach().clone() for k in ("Etot", "forces", "v_sys")],
+                        [p.grad.clone() if p.grad is not None else None for p in model.parameters()]))
+    for candidate in results[1:]:
+        for left, right in zip(results[0][0], candidate[0]):
+            torch.testing.assert_close(left, right, rtol=2e-5, atol=2e-5)
+        for left, right in zip(results[0][1], candidate[1]):
+            assert (left is None) == (right is None)
+            if left is not None:
+                torch.testing.assert_close(left, right, rtol=2e-4, atol=2e-4)
+    store.natoms[0] = 3
+    assert cache.for_batch(store, indices, batch) is None
+    with pytest.raises(ValueError, match="fixed-size"):
+        batch_runner(model, store, 2)
+
+
 class FakePES:
     coefficients = {"ang": .3, "coop": .4, "proj": .5}
     def __init__(self, x):
@@ -81,7 +127,7 @@ def test_cached_fp64_model_matches_reference(tmp_path, device):
     model = QNEPModel(cfg).to(device=device, dtype=torch.float64)
     results = []
     for use_cache in (False, True):
-        model.physics_fp64_cached_derivatives = use_cache
+        model.physics_cached_derivatives = use_cache
         model.zero_grad(set_to_none=True)
         out = model.compute_properties_qnep(batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"], batch["batch_koff"], need_forces=True, need_virial=True, backend="mulsum")
         (out["Etot"].square().sum() + out["forces"].square().sum() + out["virial"].square().sum()).backward()

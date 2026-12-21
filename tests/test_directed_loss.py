@@ -1,3 +1,4 @@
+import pytest
 import torch
 from torchnep_qnep.directed_loss import (compute_d3_loss, compute_axial_loss, compute_collective_loss,
                                     compute_fc_loss, compute_angular_extra_loss, compute_ti_thermal_loss)
@@ -60,24 +61,25 @@ def test_thermal_gradient_finite_difference():
     g=dict(state=0,atoms=[0],axis=[0.,0.,1.])
     assert torch.autograd.gradcheck(lambda y: compute_ti_thermal_loss(g,{('train',0): y},ref,S),(x,))
 
-def test_evaluate_all_terms_diagnostics_and_gradients():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_evaluate_all_terms_diagnostics_and_gradients(dtype):
     from torchnep_qnep.directed_loss import DirectedLoss
     calc=DirectedLoss.__new__(DirectedLoss)
     calc.scales=S; calc.partial=[]
-    calc.reference_e={('train',i): torch.tensor(float(i)*.001,dtype=torch.float64) for i in range(5)}
-    calc.reference_f={('train',i): torch.zeros((3,3),dtype=torch.float64) for i in range(5)}
+    calc.reference_e={('train',i): torch.tensor(float(i)*.001,dtype=dtype) for i in range(5)}
+    calc.reference_f={('train',i): torch.zeros((3,3),dtype=dtype) for i in range(5)}
     e={k:(v.clone()+.0001*(i+1)).requires_grad_() for i,(k,v) in enumerate(calc.reference_e.items())}
     f={k:(v.clone()+.001*(i+1)).requires_grad_() for i,(k,v) in enumerate(calc.reference_f.items())}
-    axis=torch.tensor([0.,0.,1.],dtype=torch.float64)
+    axis=torch.tensor([0.,0.,1.],dtype=dtype)
     selected={
       'd3':dict(id='d',pressure_GPa=0,plus=1,minus=0,n=1),
       'axial':dict(id='a',pressure_GPa=0,center=0,state=1,n=1,atoms=[0],axis=axis),
       'collective':dict(id='c',pressure_GPa=0,center=0,chain=1,all=2,chain_atoms=[0],all_atoms=[0,1],axis=axis),
       'fc':dict(id='h',pressure_GPa=0,first=0,second=1,dq=.05,axis=axis,shells=[dict(name='self',atoms=[0],weight=1)]),
       'ring_E':dict(id='re',pressure_GPa=0,state=1,ref=0,n=1),
-      'ring_F':dict(id='rf',pressure_GPa=0,state=1,atoms=[0],directions=torch.tensor([[0.,1.,0.]],dtype=torch.float64)),
+      'ring_F':dict(id='rf',pressure_GPa=0,state=1,atoms=[0],directions=torch.tensor([[0.,1.,0.]],dtype=dtype)),
       'gz':dict(id='gz',pressure_GPa=0,com60=1,free60=0,com150=3,free150=2,n=1),
-      'thermal':dict(id='t',pressure_GPa=0,state=1,atoms=[0,1],axis=axis,radial=torch.tensor([[1.,0.,0.],[0.,0.,0.]],dtype=torch.float64),mask=[True,False]),
+      'thermal':dict(id='t',pressure_GPa=0,state=1,atoms=[0,1],axis=axis,radial=torch.tensor([[1.,0.,0.],[0.,0.,0.]],dtype=dtype),mask=[True,False]),
     }
     losses,diag=calc.evaluate(selected,e,f)
     assert set(losses)==set(calc.terms)
@@ -98,6 +100,8 @@ def test_evaluate_all_terms_diagnostics_and_gradients():
         for actual, reference in zip(actual_grad,expected_grad):
             assert (actual is None) == (reference is None)
             if actual is not None: assert torch.allclose(actual,reference,rtol=1e-10,atol=1e-10)
+    assert all(v.dtype == dtype for v in losses.values())
+    assert all(v.dtype == dtype for v in diag['metrics'].values())
     assert len(diag['groups'])==8
     assert any('self_shell_eV_per_A2' in k for k in diag['metrics'])
     assert any('radial_valid_count' in k and v.item()==1 for k,v in diag['metrics'].items())
@@ -200,7 +204,7 @@ def test_fc_cached_reference_matches_uncached_weighted_negative_dq():
         phi=-(delta.index_select(0,sh['_indices'])*axis).sum(-1)/g['dq']
         sh['_ref_phi']=phi; sh['_shell_scale']=phi.sum().abs().clamp_min(S['FC_shell_floor'])
         sh['_atom_scale']=phi.square().mean().sqrt().clamp_min(S['FC_atom_floor'])
-    g['_fc_layout']=_fc_layout(shells,axis.device)
+    g['_fc_layout']=_fc_layout(shells,axis.device,axis.dtype)
     idx, membership, counts, _=g['_fc_layout']
     phi=-(delta.index_select(0,idx)*axis).sum(-1)/g['dq']
     g['_fc_ref']=(phi,(membership@phi).abs().clamp_min(S['FC_shell_floor']),

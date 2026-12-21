@@ -56,6 +56,58 @@ class Physics:
             self.pes.set_coefficients(native_l0, self.pes.calibrate_components())
         self.records = {}
         self.record_count = 0
+        self.geometry = None
+
+    def prepare_geometry(self, structures, cfg, log):
+        from .data import QNEPDataStore
+        import torch
+
+        refs = [idx for group in self.pes.groups if group["split"] == "train"
+                for split, idx in self.pes._refs(group) if split == "train"]
+        if self.directed:
+            refs += [group[key] for kind, keys in self.directed.refs_by_kind.items()
+                     for group in self.directed.groups.get(kind, []) for key in keys]
+        refs = list(dict.fromkeys(refs))
+        if not refs:
+            log("PES CUDA auxiliary cache: no training references")
+            return
+        try:
+            from .fast import Geometry, _check_inputs
+            source = self.pes.stores["train"]
+            store = QNEPDataStore([structures[i].copy() for i in refs], source.device,
+                                  source.dtype, cfg, neighbor_mode="compact")
+            _check_inputs(self.pes.model, store, None, min(64, len(refs)), auxiliary=True)
+            geometry = Geometry(self.pes.model, store)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            log(f"PES CUDA auxiliary cache unavailable, using fused predictions: {exc}")
+            if isinstance(exc, torch.cuda.OutOfMemoryError):
+                torch.cuda.empty_cache()
+            return
+        self.geometry = geometry
+        self.geometry_indices = {index: i for i, index in enumerate(refs)}
+        log(f"PES CUDA auxiliary cache: {len(refs)} training frames")
+
+    def _predict_fused(self, refs, force_refs):
+        import torch
+
+        refs = list(dict.fromkeys(refs))
+        force_refs = list(dict.fromkeys(force_refs))
+        if not refs and not force_refs:
+            return {}, {}
+        geometry = getattr(self, "geometry", None)
+        if geometry is not None and all(split == "train" and idx in self.geometry_indices
+                                        for split, idx in refs + force_refs):
+            refs = list(dict.fromkeys(refs + force_refs))
+            ids = torch.tensor([self.geometry_indices[idx] for _, idx in refs],
+                               dtype=torch.int32, device=geometry.device)
+            out = geometry.forward(ids, virial=False)
+            energies = {ref: out["Etot"][i] for i, ref in enumerate(refs)}
+            positions = {ref: i for i, ref in enumerate(refs)}
+            store = self.pes.stores["train"]
+            forces = {ref: out["forces"][positions[ref], :store.natoms[ref[1]]]
+                      for ref in force_refs}
+            return energies, forces
+        return self.pes._predict_needed(refs, force_refs)
 
     def set_stage(self, stage):
         if self.directed:
@@ -75,7 +127,7 @@ class Physics:
                 refs.extend(group)
                 if need_force:
                     force_refs.extend(group)
-        energies, forces = self.pes._predict_needed(refs, force_refs)
+        energies, forces = self._predict_fused(refs, force_refs)
         losses = self.pes.losses_from_predictions(pes_selected, energies, forces)
         directed_losses = {}
         if directed_selected:

@@ -155,6 +155,8 @@ run 1
 python -m pytest -q tests/test_nep.py tests/test_gpumd_parity.py
 ```
 
-用 `--pes-config pes_loss.json`（Python 接口 `pes_config=...`）启用 PES 和配置中的 directed 项。训练自动使用 float64 和单进程，不支持 DDP 或随机验证划分。请使用独立验证集，或在 JSON 中设置 `train_only: true`。`holdout_only: true` 需要独立验证集。
+用 `--pes-config pes_loss.json`（Python 接口 `pes_config=...`）启用 PES 和配置中的 directed 项。训练使用所选 dtype 和单进程，不支持 DDP 或随机验证划分。请使用独立验证集，或在 JSON 中设置 `train_only: true`。`holdout_only: true` 需要独立验证集。
 
-CUDA 上 `--accelerator cuda` 或 `auto` 使用 PyTorch FP64，去重 PES 与 directed 的重叠结构，按是否需要力分批预测。`mulsum` 复用描述符导数，元素不超过三种时按元素对分组计算，分组计数需要同步。显存不足或需要对照时可使用 `--accelerator eager`。checkpoint 保存系数、采样状态与更新步数，续训须保持配置和标定一致。`history.json` 逐轮记录物理项和加权项均值，最佳模型仍按原生 E/F/V/Q 损失选择。
+物理训练默认用 FP32。省略 PES JSON 的 `difference_dtype` 时，差分和梯度跟随训练精度。显式设置时须与 `--dtype` 一致。小能量差对舍入敏感，可用 `--dtype float64` 对照。
+
+CUDA 上 `--accelerator cuda` 或 `auto` 合并 PES 与 directed 的重叠结构。普通 NEP 的 FP32 紧凑邻居可缓存辅助结构，显存不足时回退到融合预测。固定原子数且无 ZBL 时，可按批次动态构建 CUDA 几何数据，保留原生损失的标签掩码。关闭物理损失时用 `auto` 可在全量缓存不可用时启用该路径。checkpoint 保存系数、采样状态与更新步数，续训须保持配置和标定一致。`history.json` 逐轮记录物理项和加权项均值，最佳模型仍按原生 E/F/V/Q 损失选择。

@@ -9,8 +9,9 @@ import numpy as np
 from torchnep_qnep.pes_loss import PESLoss
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("mode", [0, 2, 3])
-def test_real_qnep_prediction_and_gradients(mode):
+def test_real_qnep_prediction_and_gradients(mode, dtype):
     from torchnep_qnep.data import QNEPDataStore, training_structures
     from torchnep_qnep.model import QNEPModel
 
@@ -22,8 +23,8 @@ def test_real_qnep_prediction_and_gradients(mode):
                    positions=np.array([[0., 0., 0.], [1.4, 0., 0.]]),
                    energy=0., forces=np.zeros((2, 3)), charge=0.)]
     store = QNEPDataStore(training_structures(frames, cfg, "compact"),
-                          torch.device("cpu"), torch.float64, cfg)
-    model = QNEPModel(cfg).double()
+                          torch.device("cpu"), dtype, cfg)
+    model = QNEPModel(cfg).to(dtype=dtype)
     pes = PESLoss.__new__(PESLoss)
     pes.model, pes.backend, pes.stores = model, "auto", {"train": store}
     batch = store.collate([0])
@@ -41,33 +42,33 @@ def test_real_qnep_prediction_and_gradients(mode):
 
 
 class Store:
-    def __init__(self, energies):
+    def __init__(self, energies, dtype=torch.float64):
         self.predicted = energies
         self.n = len(energies)
         self.natoms = [1] * self.n
         self.energy = [0.0] * self.n
         self.has_energy_flag = [True] * self.n
         self.has_forces_flag = [False] * self.n
-        self.forces = [torch.zeros((1, 3), dtype=torch.float64) for _ in energies]
-        self.device, self.dtype = torch.device("cpu"), torch.float64
+        self.forces = [torch.zeros((1, 3), dtype=dtype) for _ in energies]
+        self.device, self.dtype = torch.device("cpu"), dtype
 
     def collate(self, ids):
         return {"ids": ids, "values": torch.tensor([self.predicted[i] for i in ids], dtype=self.dtype), "ktab": None, "ktab_off": None, "batch_kidx": None, "batch_koff": None}
 
 
 class Model(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, dtype=torch.float64):
         super().__init__()
-        self.q_scaler = torch.nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
+        self.q_scaler = torch.nn.Parameter(torch.tensor(1.0, dtype=dtype))
 
     def compute_properties_qnep(self, batch, ktab, ktab_off, batch_kidx, batch_koff, need_forces, need_virial, backend):
         result = {"Etot": batch["values"] * self.q_scaler}
         if need_forces:
-            result["forces"] = torch.zeros((len(batch["ids"]), 3), dtype=torch.float64) * self.q_scaler
+            result["forces"] = torch.zeros((len(batch["ids"]), 3), dtype=self.q_scaler.dtype) * self.q_scaler
         return result
 
 
-def setup_loss(tmp_path, mutate=None, forces=False):
+def setup_loss(tmp_path, mutate=None, forces=False, dtype=torch.float64):
     groups, energies = [], []
     # Different path populations test averaging paths before pressures.
     for pressure, path, lam, ang, coop in [(0, "a", 0, 1, 0), (0, "a", 1, 1, 1),
@@ -87,11 +88,11 @@ def setup_loss(tmp_path, mutate=None, forces=False):
     (tmp_path / "pairs.json").write_text(json.dumps({"groups": groups}))
     path = tmp_path / "config.json"
     path.write_text(json.dumps(cfg))
-    train, valid = Store(energies), Store(energies)
+    train, valid = Store(energies, dtype), Store(energies, dtype)
     if forces:
         train.has_forces_flag = [True] * train.n
         valid.has_forces_flag = [True] * valid.n
-    return PESLoss(path, Model(), train, valid, "auto")
+    return PESLoss(path, Model(dtype), train, valid, "auto")
 
 
 def test_prediction_roles_overlap_gradients_and_reuse(tmp_path):
@@ -223,3 +224,46 @@ def test_species_projection_does_not_cancel():
     assert value.item() == pytest.approx(2.25)
     gradients = torch.autograd.grad(value, (ba, sulfur))
     assert all(g.item() != 0 for g in gradients)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_all_pes_terms_follow_store_dtype(tmp_path, dtype):
+    def change(groups, cfg):
+        groups[0].update(projection_label_available=True,
+                         displacement_template_60=[[1, 0, 0]],
+                         displacement_template_150=[[0, 1, 0]])
+        cfg["alpha_proj"] = 1
+    pes = setup_loss(tmp_path, change, forces=True, dtype=dtype)
+    group = pes.groups[0]
+    refs = pes._refs(group)
+    energy = {ref: torch.tensor(v, dtype=dtype, requires_grad=True)
+              for ref, v in zip(refs, [.001, .002, .003, .004])}
+    force = {ref: torch.tensor([[v, v * 2, 0.]], dtype=dtype, requires_grad=True)
+             for ref, v in zip(refs[2:], [.1, .2])}
+    losses = pes.losses_from_predictions({"ang": [group], "coop": [group], "proj": [group]}, energy, force)
+    assert all(value.dtype == dtype and torch.isfinite(value) for value in losses.values())
+    assert pes._reference_proj[group["group_id"]].dtype == dtype
+    grads = torch.autograd.grad(sum(losses.values()), list(energy.values()) + list(force.values()), allow_unused=True)
+    assert all(g is not None and g.dtype == dtype and torch.isfinite(g).all() for g in grads)
+
+
+@pytest.mark.parametrize("dtype,name", [(torch.float32, "float32"), (torch.float64, "float64")])
+def test_difference_dtype_tracks_store(tmp_path, dtype, name):
+    loss = setup_loss(tmp_path, lambda g, c: c.update(difference_dtype=name), dtype=dtype)
+    assert loss.stores["train"].dtype == dtype
+    other = "float64" if name == "float32" else "float32"
+    with pytest.raises(ValueError, match="difference_dtype"):
+        setup_loss(tmp_path, lambda g, c: c.update(difference_dtype=other), dtype=dtype)
+    with pytest.raises(ValueError, match="difference_dtype"):
+        setup_loss(tmp_path, lambda g, c: c.update(difference_dtype="float16"), dtype=dtype)
+
+
+def test_reference_energy_cache_handles_missing_labels(tmp_path):
+    existing = setup_loss(tmp_path, dtype=torch.float32)
+    train, valid = existing.stores["train"], existing.stores["valid"]
+    train.energy.append(None)
+    train.has_energy_flag.append(False)
+    train.n += 1
+    loss = PESLoss(tmp_path / "config.json", Model(torch.float32), train, valid, "auto")
+    assert loss._energy_refs["train"].dtype == torch.float32
+    assert loss._energy_refs["train"][-1] == 0
