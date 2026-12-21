@@ -256,6 +256,22 @@ def train_qnep(config_file: str = "nep.in",
     from .physics import options as physics_options
     pes_options = physics_options(pes_config, dtype, accelerator, valid_ratio, valid_file)
     ion_options = _ion_options(ion_config)
+    ion_validation_spec = ion_options.pop("validation_response", None) if ion_options is not None else None
+    if ion_validation_spec is not None:
+        if valid_file is None:
+            raise ValueError("ion validation_response requires an explicit valid_file")
+        response = ion_options.get("response")
+        root = os.path.dirname(ion_config)
+        if response and os.path.realpath(os.path.join(root, response["file"])) == os.path.realpath(os.path.join(root, ion_validation_spec["file"])):
+            raise ValueError("training and validation response files must be separate")
+    if ion_options is not None:
+        from .ion_loss import resolve_weights
+        if ion_validation_spec is not None and set(ion_options) == {"enabled"}:
+            ion_options = None
+    if ion_options is not None:
+        ion_weights = resolve_weights(ion_options)
+        if not any(ion_weights.values()) and not ion_options.get("log_only"):
+            ion_options = None
     if ion_options is not None and valid_file is None and valid_ratio not in (None, 0):
         raise ValueError("ion loss requires an independent validation file or valid_ratio=0")
     os.makedirs(output_dir, exist_ok=True)
@@ -391,8 +407,6 @@ def train_qnep(config_file: str = "nep.in",
     # ---- model -----------------------------------------------------------
     ckpt_path = os.path.join(output_dir, "checkpoint.pt")
     resumed = ck is not None
-    if resumed and ck.get("ion_config") != ion_options:
-        raise ValueError("cannot change ion configuration on restart")
     if resumed and ((ck.get("pes_state") is None) != (pes_options is None)):
         raise ValueError("cannot change PES enablement on restart")
 
@@ -553,14 +567,34 @@ def train_qnep(config_file: str = "nep.in",
         if auxiliary_structs is not None:
             physics.prepare_geometry(auxiliary_structs, cfg, _log)
     ion = None
+    ion_val = None
+    if ion_validation_spec is not None:
+        from .ion_loss import validation_response
+        ion_val = validation_response(ion_config, ion_validation_spec, cfg, model, store_val, backend, neighbor_mode)
     if ion_options is not None:
         from .ion_loss import IonLoss
+        if model.model_name == "nep" and (ion_weights["lr"] or ion_weights["lr_ii"] or
+                                          set(ion_options.get("log_only", [])) & {"lr_oh", "lr_ii"}):
+            _log("warning: NEP long-range response is physically zero beyond its cutoff")
         ion = IonLoss(ion_config, ion_options, train_frames, cfg, model, store, backend, neighbor_mode,
                       step=ck.get("ion_step", 0) if resumed else 0,
                       use_cuda=accelerator != "eager" and requested_backend == "auto",
                       batch_size=max(batch_s1, batch_s2))
-        if resumed and ck.get("ion_calibration") != ion.calibration:
+        if resumed and ck.get("ion_config") == ion_options and ck.get("ion_calibration") != ion.calibration:
             raise ValueError("ion response calibration changed on restart")
+        for number, stage_weights in ((1, s1), (2, s2)):
+            effective = {k: v * stage_weights["lambda_e" if k == "iso" else "lambda_f"]
+                         for k, v in ion_weights.items()}
+            _log(f"ion stage {number}: configured {ion_weights}; effective {effective}")
+            if any(ion_weights[k] and not effective[k] for k in ion_weights):
+                _log(f"warning: ion stage {number} has zero base loss weight")
+    def ion_checkpoint():
+        if ion is not None:
+            return {"ion_config": ion_options, "ion_step": ion.step, "ion_calibration": ion.calibration}
+        if resumed and "ion_step" in ck:
+            return {"ion_config": None, "ion_step": ck["ion_step"], "ion_calibration": None}
+        return {}
+
     auxiliary_structs = None
 
     if start_epoch >= epochs:
@@ -791,6 +825,8 @@ def train_qnep(config_file: str = "nep.in",
             history[-1]["physics"] = physics.epoch_metrics()
         if ion is not None:
             history[-1]["ion"] = ion.epoch_metrics()
+        if do_val and ion_val is not None:
+            history[-1]["ion_validation"] = ion_val.validation_metrics(batch_size)
 
 
         # ---- LR plateau schedule ----
@@ -800,7 +836,7 @@ def train_qnep(config_file: str = "nep.in",
         if (epoch + 1) % max(1, checkpoint_interval) == 0:
             _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
                              **({"pes_state": physics.state_dict()} if physics else {}),
-                             **({"ion_config": ion_options, "ion_step": ion.step, "ion_calibration": ion.calibration} if ion else {}))
+                             **ion_checkpoint())
 
         if (val is not None or store_val is None) and cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]):
             _log(f"[epoch {epoch + 1}] early stop after "
@@ -836,7 +872,7 @@ def train_qnep(config_file: str = "nep.in",
     if epochs > start_epoch:
         _save_checkpoint(ckpt_path, model, optim, epochs, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
                              **({"pes_state": physics.state_dict()} if physics else {}),
-                             **({"ion_config": ion_options, "ion_step": ion.step, "ion_calibration": ion.calibration} if ion else {}))
+                             **ion_checkpoint())
     from .predict import write_parity_files
 
     def finish(split, dataset, geometry):
@@ -993,7 +1029,7 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
             batch["num_structures"], dtype=dt, device=dev)
 
         if ion is not None:
-            loss = loss + ion.loss(ci, batch, out, lambdas["lambda_f"])
+            loss = loss + ion.loss(ci, batch, out, lambdas["lambda_f"], lambdas["lambda_e"])
         optim.zero_grad(set_to_none=True)
         if physics is None:
             loss.backward()

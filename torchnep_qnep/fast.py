@@ -731,9 +731,11 @@ class Geometry:
         self.run("angular", self.angular_threads, len(s) // self.atoms, s, fp, dw, y, ds, mode, 0)
         return y, ds
 
-    def forward(self, ids, virial=True, project=True, parameters=None):
+    def forward(self, ids, virial=True, project=True, parameters=None, energy_only=False):
         """One dense batch. Padded atoms carry zero charge, energy and force."""
         m = self.model
+        if energy_only:
+            virial = False
         if virial and m.charge_mode and self.matrix.size(0) != 10:
             raise ValueError("force-only electrostatic cache cannot compute virials")
 
@@ -751,6 +753,7 @@ class Geometry:
         b0 = torch.stack([weight(net.b0) for net in m.fitting_nets])
         heads = torch.stack([weight(net.w1) for net in m.fitting_nets])
         ei, qi, hidden = _Network.apply(desc, w0, b0, heads, ids, self)
+        relative_ei = ei if energy_only else None
         ei = ei - weight(m.b1)
         qi = qi * valid
         total_q = qi.sum(1)
@@ -767,6 +770,11 @@ class Geometry:
         else:
             d = torch.zeros_like(qi)
             ee = torch.zeros_like(total_q)
+        if energy_only:
+            ref = m.energy_reference[self.types.index_select(0, ids)]
+            zbl = self.zbl.index_select(0, ids)
+            return {"Etot": ((ei + zbl + ref) * valid).sum(1) + ee,
+                    "E_relative": ((relative_ei + zbl) * valid).sum(1) + ee}
         fp = _Response.apply(hidden, d, w0, heads, ids, self)
         rad, ang = fp.split((m.dim_radial, m.dim - m.dim_radial), 1)
         w = _Weights.apply(s, ang, self)
@@ -1307,7 +1315,7 @@ def objective(
         + lambdas["lambda_q"] * (sq / ne)
     )
     if ion is not None:
-        loss = loss + ion.graph_loss(ids, active, out, parameters, lambdas["lambda_f"])
+        loss = loss + ion.graph_loss(ids, active, out, parameters, lambdas["lambda_f"], lambdas["lambda_e"])
     return loss, stats.detach()
 
 

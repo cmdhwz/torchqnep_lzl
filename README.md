@@ -165,26 +165,39 @@ CUDA 上 `--accelerator cuda` 或 `auto` 合并 PES 与 directed 的重叠结构
 
 ### 离子专项损失
 
-使用 `--ion-config ion.json` 或 `train_qnep(ion_config="ion.json")`。只有显式设置 `enabled: true` 才启用；默认关闭。以下数值仅为格式示例，不能直接作为正式训练参数：
+需要独立响应验证时，指定 `--valid` 和单独的验证响应文件，并在已启用的 JSON 中添加 `"validation_response": {"file": "valid_pairs.xyz", "channels": ["lr_ii"], "pairs": [{"parent": 0, "plus": 1, "minus": 2, "ion": 0, "h": 0.02, "direction": [1, 0, 0]}]}`。每次常规验证时遍历验证对，记录到 `history.json` 的 `ion_validation`，不参与标定、优化或最佳模型选择。响应统计顺序为 SR-OH、LR-OH、SR-II、LR-II，各有四个方向组。OH 按目标原子统计，II 先在对内平均，再按微扰对等权。未请求 II 时仅保留前八列。
+
+通过 `--ion-config ion.json` 或 `train_qnep(ion_config="ion.json")` 指定配置，只有 `enabled: true` 才启用。以下数值仅说明格式，实际训练须重新确定壳半径、配对和校准值。
 
 ```json
 {
   "enabled": true,
-  "weights": {"ion": 0.05, "shell": 0.10, "sr": 1.0, "lr": 0.0},
+  "alpha_ion": 0.05, "alpha_shell": 0.1,
+  "alpha_sr": 1.0, "alpha_lr": 0.0,
+  "beta_ii": 0.0, "gamma_ii": 0.0, "alpha_iso": 0.0,
+  "ion_group_weights": [0.7, 0.3],
+  "shell_layer_weights": [0.7, 0.3],
+  "sharing_weights": [1.0, 1.5, 2.0],
+  "r_ct": 2.6923, "shared_shell": true,
   "shells": {"Na-O": [3.5, 5.5], "Na-H": [3.5, 5.5], "Cl-O": [3.5, 5.5], "Cl-H": [3.5, 5.5]},
   "response": {
     "file": "pairs.xyz", "f0": 0.1,
-    "k_min": {"sr": {"Na-O": 0.01}, "lr": {"Na-O": 0.01}},
-    "lr_verified": false,
+    "k_min": {"sr": {"Na-O": 0.01}},
     "pairs": [{"parent": 0, "plus": 1, "minus": 2, "ion": 0, "h": 0.02, "direction": [1, 0, 0], "targets": [1]}]
   }
 }
 ```
 
-四组依次为 Na-O、Na-H、Cl-O、Cl-H；`k_min` 只需提供有效组。`response.pairs` 必须是预先通过噪声和收敛筛选的训练清单，可选 `targets` 用全局原子下标限定质量合格的目标；全部响应索引在独立响应 XYZ 中从零开始。正的 LR 权重仅用于 qNEP，且必须设置 `lr_verified: true`。响应计算可自动缓存 CUDA 几何，`eager` 可作为参考路径。
+七个通道为 Ion、Shell、SR-OH、LR-OH、SR-II、LR-II 和 Iso。前四项分别由 `alpha_ion`、`alpha_shell`、`alpha_sr`、`alpha_lr` 指定，II 权重分别为 `alpha_sr * beta_ii` 和 `alpha_lr * gamma_ii`，Iso 权重为 `alpha_iso`。新格式中未指定的权重均为零。`effective_weights` 可覆盖响应通道最终权重，键为 `sr_oh`、`lr_oh`、`sr_ii`、`lr_ii`。例如 `"effective_weights": {"sr_ii": 0.2}` 可在 `alpha_sr` 为零时单独启用 SR-II。权重和比例必须有限且非负。
 
-仅训练 Ion 和 Shell 时省略 `response` 并将 sr 和 lr 设为 0。每步复用静态训练帧的力，专项项按当前阶段的 lambda_f 加权，不再乘帧权或元素权。壳半径单位为 Å，应由训练集 RDF 确定。静态计数依次为 Na、Cl、上述四组各自的第一、第二层。
+仅使用旧格式时可写 `"weights": {"ion": 0.05, "shell": 0.1, "sr": 1.0, "lr": 0.0}`。其默认值依次为 0.05、0.10、有 response 时 1 否则 0、0。顶层新格式字段会启用新模式，未指定项默认归零。仅训练 Ion 和 Shell 时省略 response 并显式将响应权重设为零。
 
-响应文件路径相对 JSON，须与静态数据分开。每步对 Na、Cl 分别轮取一对，正负端只进入响应项。h 用 Å，direction 为单位矢量。f0 为冻结基线在训练校准集的分量力 RMSE（eV/Å）。用清单内所有合格对按组计算 RMS，再用 k_min（eV/Å²）设下限。近场取母构型距离不超过 5.5 Å 的 O/H，远场要求距离严格大于 5.5 Å 和两倍最大局域截断加 h。响应统计先列 SR 四组，再列 LR 四组。LR 仅在数据和梯度验收通过后考虑 0.30。
+`ion_group_weights` 对应每种离子内部的普通组与多接触组（异号接触数 ≥ 2），Na 和 Cl 之间按非空元素等权。`shell_layer_weights` 对应第一、第二层，`sharing_weights` 对应第一层共享离子数 1、2、≥ 3，使用时再除以共享元素种数。默认值分别为 `[0.7, 0.3]`、`[0.7, 0.3]`、`[1, 1.5, 2]`。`r_ct` 默认 2.6923 Å，`shared_shell` 默认 true。新格式静态统计先列 Na 普通、Na 多接触、Cl 普通、Cl 多接触，再按 Na-O、Na-H、Cl-O、Cl-H 各列第一、第二层权重和。
 
-使用独立验证集或不划分验证集。按母构型和来源轨迹在外部划分，启用时不支持随机划分和 DDP。续训须保持数据、配置与标定一致。训练各项见 `history.json` 的 `ion`，最佳模型仍按原始验证目标选择。
+响应文件相对 JSON 路径，须与静态数据分开。`parent`、`plus`、`minus` 为响应 XYZ 中从零开始的帧索引，`ion` 和可选 `targets` 为该文件中从零开始的原子索引。预先筛选噪声和收敛合格的训练配对，`h` 用 Å，`direction` 为单位矢量。每步对 Na、Cl 分别轮取一对。OH 顺序为 Na-O、Na-H、Cl-O、Cl-H，II 顺序为 Na-Na、Na-Cl、Cl-Na、Cl-Cl。近场默认半径 5.5 Å，可通过 `r_sr` 指定，远场还须严格超过两倍最大局域截断加 h。
+
+`f0` 是冻结基线在训练校准集的分量力 RMSE（eV/Å）。每个有效区域和组须提供正的 `k_ref` 或 `k_min`（eV/Å²），显式 `k_ref` 优先，否则用合格配对的响应 RMS 和 `k_min` 取较大值。示例仅覆盖有有效 Na-O 目标的情况，其他有效组须补齐。`log_only` 可列出上述响应通道，要求其有效训练权重为零，例如 `"log_only": ["lr_oh"]`。它只在训练流计算和记录，不加入训练目标，也不是独立验证。LR 没有 `lr_verified` 门槛，普通 NEP 的截断外长程响应物理上为零，程序会警告。启用 LR 前应自行完成数据和梯度验收。
+
+启用 Iso 时设置正的 `alpha_iso` 和例如 `"iso": {"e0": 0.1, "d0": 0.01, "delta_e_min": 0.0, "pairs": [{"a": 0, "b": 1, "weight": 1.0}]}`。`a`、`b` 是静态训练帧的零起始索引，须不同且同组成、同晶胞和电荷，Na 和 Cl 数相等且非零，并有能量标签。配对前需核实 DFT 设置和弛豫协议一致。每步计算所有配置对，重复端点只预测一次。`e0`（eV/atom）、`d0`（eV/NaCl）为正的固定校准尺度，`weight` 默认为 1，`delta_e_min` 默认为 0，用于符号准确率筛选。
+
+专项力和响应项乘当前阶段 `lambda_f`，Iso 乘当前阶段 `lambda_e`。静态项复用训练帧的力，不再乘帧权或元素权。响应校准在初始化时根据完整合格配对计算，训练中固定使用。续训允许修改权重等配置，配置完全相同时会检查响应标定是否改变。修改配置后应自行确认数据和标定一致，避免将不同目标的训练结果直接比较。使用独立验证集或不划分验证集，按母构型和来源轨迹在外部划分，启用时不支持随机划分和 DDP。训练项记录于 `history.json` 的 `ion`，最佳模型仍按原始验证目标选择。
