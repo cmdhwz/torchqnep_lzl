@@ -160,3 +160,29 @@ python -m pytest -q tests/test_nep.py tests/test_gpumd_parity.py
 物理训练默认用 FP32。省略 PES JSON 的 `difference_dtype` 时，差分和梯度跟随训练精度。显式设置时须与 `--dtype` 一致。小能量差对舍入敏感，可用 `--dtype float64` 对照。
 
 CUDA 上 `--accelerator cuda` 或 `auto` 合并 PES 与 directed 的重叠结构。普通 NEP 的 FP32 紧凑邻居可缓存辅助结构，显存不足时回退到融合预测。固定原子数且无 ZBL 时，可按批次动态构建 CUDA 几何数据，保留原生损失的标签掩码。关闭物理损失时用 `auto` 可在全量缓存不可用时启用该路径。checkpoint 保存系数、采样状态与更新步数，续训须保持配置和标定一致。`history.json` 逐轮记录物理项和加权项均值，最佳模型仍按原生 E/F/V/Q 损失选择。
+
+### 离子专项损失
+
+使用 `--ion-config ion.json` 或 `train_qnep(ion_config="ion.json")`。只有显式设置 `enabled: true` 才启用；默认关闭。以下数值仅为格式示例，不能直接作为正式训练参数：
+
+```json
+{
+  "enabled": true,
+  "weights": {"ion": 0.05, "shell": 0.10, "sr": 1.0, "lr": 0.0},
+  "shells": {"Na-O": [3.5, 5.5], "Na-H": [3.5, 5.5], "Cl-O": [3.5, 5.5], "Cl-H": [3.5, 5.5]},
+  "response": {
+    "file": "pairs.xyz", "f0": 0.1,
+    "k_min": {"sr": {"Na-O": 0.01}, "lr": {"Na-O": 0.01}},
+    "lr_verified": false,
+    "pairs": [{"parent": 0, "plus": 1, "minus": 2, "ion": 0, "h": 0.02, "direction": [1, 0, 0], "targets": [1]}]
+  }
+}
+```
+
+四组依次为 Na-O、Na-H、Cl-O、Cl-H；`k_min` 只需提供有效组。`response.pairs` 必须是预先通过噪声和收敛筛选的训练清单，可选 `targets` 用全局原子下标限定质量合格的目标；全部响应索引在独立响应 XYZ 中从零开始。正的 LR 权重仅用于 qNEP，且必须设置 `lr_verified: true`。响应计算可自动缓存 CUDA 几何，`eager` 可作为参考路径。
+
+仅训练 Ion 和 Shell 时省略 `response` 并将 sr 和 lr 设为 0。每步复用静态训练帧的力，专项项按当前阶段的 lambda_f 加权，不再乘帧权或元素权。壳半径单位为 Å，应由训练集 RDF 确定。静态计数依次为 Na、Cl、上述四组各自的第一、第二层。
+
+响应文件路径相对 JSON，须与静态数据分开。每步对 Na、Cl 分别轮取一对，正负端只进入响应项。h 用 Å，direction 为单位矢量。f0 为冻结基线在训练校准集的分量力 RMSE（eV/Å）。用清单内所有合格对按组计算 RMS，再用 k_min（eV/Å²）设下限。近场取母构型距离不超过 5.5 Å 的 O/H，远场要求距离严格大于 5.5 Å 和两倍最大局域截断加 h。响应统计先列 SR 四组，再列 LR 四组。LR 仅在数据和梯度验收通过后考虑 0.30。
+
+使用独立验证集或不划分验证集。按母构型和来源轨迹在外部划分，启用时不支持随机划分和 DDP。续训须保持数据、配置与标定一致。训练各项见 `history.json` 的 `ion`，最佳模型仍按原始验证目标选择。

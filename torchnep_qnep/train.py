@@ -68,6 +68,15 @@ def _stage_overrides(config: dict) -> Tuple[dict, dict]:
     return s1, s2
 
 
+def _ion_options(path):
+    if path is None:
+        return None
+    with open(path, encoding="utf-8") as f:
+        options = json.load(f)
+    if not isinstance(options, dict) or not isinstance(options.get("enabled", False), bool):
+        raise ValueError("ion config enabled must be a boolean")
+    return options if options.get("enabled", False) else None
+
 def _load_checkpoint(output_dir, restart):
     path = os.path.join(output_dir, "checkpoint.pt")
     return torch.load(path, map_location="cpu", weights_only=False) if restart and os.path.exists(path) else None
@@ -201,6 +210,7 @@ def train_qnep(config_file: str = "nep.in",
                export_legacy: Optional[bool] = None,
                accelerator: str = "auto",
                pes_config: Optional[str] = None,
+               ion_config: Optional[str] = None,
                **overrides) -> dict:
     """Train NEP4, qNEP2 or qNEP3 with TorchNEP.
 
@@ -237,6 +247,9 @@ def train_qnep(config_file: str = "nep.in",
     """
     from .physics import options as physics_options
     pes_options = physics_options(pes_config, dtype, accelerator, valid_ratio, valid_file)
+    ion_options = _ion_options(ion_config)
+    if ion_options is not None and valid_file is None and valid_ratio not in (None, 0):
+        raise ValueError("ion loss requires an independent validation file or valid_ratio=0")
     os.makedirs(output_dir, exist_ok=True)
     t_start = time.time()
 
@@ -370,6 +383,8 @@ def train_qnep(config_file: str = "nep.in",
     # ---- model -----------------------------------------------------------
     ckpt_path = os.path.join(output_dir, "checkpoint.pt")
     resumed = ck is not None
+    if resumed and ck.get("ion_config") != ion_options:
+        raise ValueError("cannot change ion configuration on restart")
     if resumed and ((ck.get("pes_state") is None) != (pes_options is None)):
         raise ValueError("cannot change PES enablement on restart")
 
@@ -418,7 +433,7 @@ def train_qnep(config_file: str = "nep.in",
     batch_s1 = min(s1["batch"], n_train)
     batch_s2 = min(s2["batch"], n_train)
     compilation = None
-    if pes_options is None and (accelerator == "cuda" or (accelerator == "auto" and dev.type == "cuda" and backend == "auto")):
+    if pes_options is None and ion_options is None and (accelerator == "cuda" or (accelerator == "auto" and dev.type == "cuda" and backend == "auto")):
         from .fast import precompile, prepare, StepGraph, ValidationGraph, evaluate
         try:
             compilation = precompile(model, store, store_val, max(batch_s1, batch_s2))
@@ -529,6 +544,15 @@ def train_qnep(config_file: str = "nep.in",
                           ck.get("pes_state") if resumed else None, native_l0, fused=physics_cuda)
         if auxiliary_structs is not None:
             physics.prepare_geometry(auxiliary_structs, cfg, _log)
+    ion = None
+    if ion_options is not None:
+        from .ion_loss import IonLoss
+        ion = IonLoss(ion_config, ion_options, train_frames, cfg, model, store, backend, neighbor_mode,
+                      step=ck.get("ion_step", 0) if resumed else 0,
+                      use_cuda=accelerator != "eager" and requested_backend == "auto",
+                      batch_size=max(batch_s1, batch_s2))
+        if resumed and ck.get("ion_calibration") != ion.calibration:
+            raise ValueError("ion response calibration changed on restart")
     auxiliary_structs = None
 
     if start_epoch >= epochs:
@@ -581,9 +605,9 @@ def train_qnep(config_file: str = "nep.in",
 
     streaming_geometry = None
     auxiliary_geometry = getattr(physics, "geometry", None)
-    if (graph is None and dev.type == "cuda" and dt == torch.float32
+    if (getattr(ion, "native_geometry", None) is None and graph is None and dev.type == "cuda" and dt == torch.float32
             and neighbor_mode == "compact" and requested_backend == "auto"
-            and (auxiliary_geometry is not None or (pes_options is None and accelerator == "auto"))):
+            and (auxiliary_geometry is not None or (ion is not None and accelerator != "eager") or (pes_options is None and accelerator == "auto"))):
         try:
             from .fast import batch_runner
             streaming_geometry = batch_runner(model, store, max(batch_s1, batch_s2), auxiliary_geometry)
@@ -661,7 +685,7 @@ def train_qnep(config_file: str = "nep.in",
             chunks = [order[i:i + batch_size] for i in range(0, n_train, batch_size)]
             acc, bad_steps, t_steps = _streaming_epoch(
                 model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics,
-                streaming_geometry)
+                streaming_geometry, ion)
 
         if bad_steps >= n_steps:
             raise RuntimeError("all training steps had non-finite gradients")
@@ -744,6 +768,8 @@ def train_qnep(config_file: str = "nep.in",
                             val_loss=(val["loss"] if val else None)))
         if physics is not None:
             history[-1]["physics"] = physics.epoch_metrics()
+        if ion is not None:
+            history[-1]["ion"] = ion.epoch_metrics()
 
 
         # ---- LR plateau schedule ----
@@ -752,7 +778,8 @@ def train_qnep(config_file: str = "nep.in",
 
         if (epoch + 1) % max(1, checkpoint_interval) == 0:
             _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
-                             **({"pes_state": physics.state_dict()} if physics else {}))
+                             **({"pes_state": physics.state_dict()} if physics else {}),
+                             **({"ion_config": ion_options, "ion_step": ion.step, "ion_calibration": ion.calibration} if ion else {}))
 
         if (val is not None or store_val is None) and cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]):
             _log(f"[epoch {epoch + 1}] early stop after "
@@ -776,7 +803,8 @@ def train_qnep(config_file: str = "nep.in",
         for result in pending.values():
             result.result()
     training_seconds = time.perf_counter() - training_start
-    accelerator_used = ("cuda-physics" if physics_cuda else
+    accelerator_used = ("cuda-ion" if getattr(ion, "native_geometry", None) is not None else
+                        "cuda-physics" if physics_cuda else
                         "cuda" if graph is not None else
                         "cuda-streaming" if streaming_geometry is not None else "eager")
     del graph, validate
@@ -785,7 +813,8 @@ def train_qnep(config_file: str = "nep.in",
                 export_legacy)
     if epochs > start_epoch:
         _save_checkpoint(ckpt_path, model, optim, epochs, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
-                             **({"pes_state": physics.state_dict()} if physics else {}))
+                             **({"pes_state": physics.state_dict()} if physics else {}),
+                             **({"ion_config": ion_options, "ion_step": ion.step, "ion_calibration": ion.calibration} if ion else {}))
     from .predict import write_parity_files
 
     def finish(split, dataset, geometry):
@@ -854,7 +883,7 @@ def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> 
 
 
 def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn, physics=None,
-                     streaming_geometry=None):
+                     streaming_geometry=None, ion=None):
     """Eager PyTorch path, also used when GPU geometry caching is unavailable."""
     dt, dev = store.dtype, store.device
     lambda_q = lambdas["lambda_q"]
@@ -871,16 +900,19 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
     # assembly) runs one batch ahead in a background thread, overlapping
     # with the GPU compute of the previous batch.  Collating inline cost
     # ~30% of the step wall time.
-    for ci, batch in zip(chunks, iter_collated(store, [ci.tolist() for ci in chunks])):
+    native_cache = getattr(ion, "native_geometry", None)
+    batches = ion.batches(chunks) if native_cache is not None else iter_collated(store, [ci.tolist() for ci in chunks])
+    for ci, batch in zip(chunks, batches):
         t_step0 = time.time()
         before = dict(acc)
         fw = batch["weight"]
         na = batch["natoms"].to(dt)
 
         cache = streaming_geometry
-        dynamic = cache.for_batch(store, ci, batch) if cache is not None else None
+        dynamic = native_cache if native_cache is not None else (cache.for_batch(store, ci, batch) if cache is not None else None)
         if dynamic is not None:
-            ids = torch.arange(len(ci), device=dev, dtype=torch.int32)
+            ids = (torch.as_tensor(ci, device=dev, dtype=torch.int32) if native_cache is not None
+                   else torch.arange(len(ci), device=dev, dtype=torch.int32))
             out = dynamic.forward(ids, virial=store.has_virial)
             out["forces"] = out["forces"].reshape(-1, 3)
             out["q"] = out["q"].reshape(-1)
@@ -938,6 +970,8 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
         acc["nQ"] = acc["nQ"] + torch.as_tensor(
             batch["num_structures"], dtype=dt, device=dev)
 
+        if ion is not None:
+            loss = loss + ion.loss(ci, batch, out, lambdas["lambda_f"])
         optim.zero_grad(set_to_none=True)
         if physics is None:
             loss.backward()
@@ -963,6 +997,8 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
 
         if physics is not None:
             physics.success()
+        if ion is not None:
+            ion.success()
 
         # Shared energy bias: GPUMD fits b1 as the energy offset
         # (``report_error``: b1 += energy_shift).  Etot contains -b1, so

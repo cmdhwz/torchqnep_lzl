@@ -149,6 +149,9 @@ def train_qnep_ddp(config_file: str = "nep.in",
     and ``None`` elsewhere.  ``export_legacy`` mirrors
     :func:`torchnep_qnep.train.train_qnep`: ``None`` means "on for zero-reference qnep2".
     """
+    from .train import _ion_options
+    if _ion_options(overrides.pop("ion_config", None)) is not None:
+        raise ValueError("ion training requires a single process")
     if overrides.get("pes_config") is not None:
         raise ValueError("PES training requires a single process")
     rank = int(os.environ.get("RANK", 0))
@@ -166,6 +169,8 @@ def train_qnep_ddp(config_file: str = "nep.in",
 
     from .train import _load_checkpoint
     ck = _load_checkpoint(output_dir, restart)
+    if ck is not None and ck.get("ion_config") is not None:
+        raise ValueError("cannot resume an ion checkpoint with DDP")
     if ck is not None and ck.get("pes_state") is not None:
         raise ValueError("cannot resume a PES checkpoint with DDP")
     if ck is not None:
