@@ -338,6 +338,21 @@ class _Forces(torch.autograd.Function):
         return dw, dg, None, None, None
 
 
+class _ElectroEnergy(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, ids, cache):
+        q = q.contiguous()
+        potential = torch.empty_like(q)
+        cache.electro("electro_energy", ids, q, potential)
+        ctx.save_for_backward(potential)
+        return (q * potential).sum(1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        potential, = ctx.saved_tensors
+        return 2 * potential * grad[:, None], None, None
+
+
 class _Electro(torch.autograd.Function):
     """The six virial terms are quadratic forms with symmetric matrices.
     Their derivatives use Wq saved by the forward pass, so backward only
@@ -760,13 +775,18 @@ class Geometry:
         if m.charge_mode:
             charge = self.targets["charge"].index_select(0, ids)
             q = (qi + ((charge - total_q) / na)[:, None]) * valid
-            potential, fe, ve = _Electro.apply(q, ids, self, virial)
-            if m.ewald.self_energy:
-                potential = potential - (K_C_SP * m.ewald.alpha / np.sqrt(np.pi)) * q
-            ee = (q * potential).sum(1)
-            d = 2 * potential
-            if project:
-                d = d - (d.sum(1) / na)[:, None]
+            if energy_only:
+                ee = _ElectroEnergy.apply(q, ids, self)
+                if m.ewald.self_energy:
+                    ee = ee - (K_C_SP * m.ewald.alpha / np.sqrt(np.pi)) * (q * q).sum(1)
+            else:
+                potential, fe, ve = _Electro.apply(q, ids, self, virial)
+                if m.ewald.self_energy:
+                    potential = potential - (K_C_SP * m.ewald.alpha / np.sqrt(np.pi)) * q
+                ee = (q * potential).sum(1)
+                d = 2 * potential
+                if project:
+                    d = d - (d.sum(1) / na)[:, None]
         else:
             d = torch.zeros_like(qi)
             ee = torch.zeros_like(total_q)
@@ -1055,11 +1075,15 @@ class StepGraph:
         # The packed loss normalizes over the active frames in each block.
         # Bound this loop and retain autograd for partially frozen models.
         supported = size <= 64 and len(self.params) == 2 + cache.model.num_types * 3
-        self.packed = PackedStep(cache, lambdas, type_weight) if supported and ion is None else None
+        if ion is not None and getattr(ion, "packed_ready", False) and cache is not ion.native_geometry:
+            raise ValueError("packed ion loss requires its native geometry cache")
+        self.packed = PackedStep(cache, lambdas, type_weight) if supported and (ion is None or getattr(ion, "packed_ready", False)) else None
+        if self.packed is not None:
+            self.packed.ion = ion
         # The packed graph can read the entire shuffled epoch directly.
         # Reserve one extra padded row and two integers for cursor and end.
         self.order = None
-        if self.packed is not None:
+        if self.packed is not None and ion is None:
             self.order = self.ids.new_zeros(2 + cache.nat.numel() + size)
             self.packed.order = self.order
         self.accumulate = self.packed is not None and self.optimizer is not None
@@ -1089,7 +1113,7 @@ class StepGraph:
                 self._adam(self.bad.new_ones(()))
             # Warm-up runs on this stream. Capture directly to avoid a
             # process-wide garbage collection at every stage change.
-            update = self._packed_update() if self.accumulate else None
+            update = self._packed_update() if self.accumulate and self.ion is None else None
             stream.synchronize()
             torch.cuda.empty_cache()
             self.graph.capture_begin()
@@ -1102,6 +1126,8 @@ class StepGraph:
                         update=update,
                     )
                     if skip is not None:
+                        if self.ion is not None:
+                            self.ion.graph_success(skip == 0)
                         self._adam(skip)
                 else:
                     self.stats, self.finite = self._step()
@@ -1353,7 +1379,7 @@ def _predict_full_groups(cache, groups, lambdas, tw, outputs):
 
 @torch.no_grad()
 def evaluate(cache, batch_size, lambdas, type_weight, outputs=None):
-    ids = torch.arange(len(cache.nat), dtype=torch.int32, device=cache.device)
+    ids = torch.arange(getattr(cache, "native_count", len(cache.nat)), dtype=torch.int32, device=cache.device)
     groups = ids.split(batch_size)
     full = len(ids) // batch_size
     totals = []

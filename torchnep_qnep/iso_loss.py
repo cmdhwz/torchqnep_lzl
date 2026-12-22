@@ -52,6 +52,10 @@ class IsoLoss:
         self.count = torch.tensor(counts, device=dev, dtype=dtype)
         self.weight = torch.tensor(weights, device=dev, dtype=dtype)
         self.pair_count = self.weight.new_tensor(len(self.a))
+        self.weight_sum = self.weight.sum()
+        self.valid = (self.ref / self.count).abs() > self.threshold
+        self.ref_sign = self.ref.sign()
+        self.valid_count = self.valid.sum()
         self.batch = None
 
     def loss(self, geometry, parameters, pending):
@@ -70,14 +74,13 @@ class IsoLoss:
             energy = out['E_elec'].scatter_add(0, batch['struct_idx'].long(), out['Ei'].reshape(-1) + self.model.b1)
         delta = energy[self.a] - energy[self.b]
         error = (delta - self.ref) / self.count
-        mse = (self.weight * error.square()).sum() / self.weight.sum()
+        mse = (self.weight * error.square()).sum() / self.weight_sum
         loss = self.e0**2 * mse / self.d0**2
-        valid = (self.ref / self.count).abs() > self.threshold
-        correct = (delta.sign() == self.ref.sign()) & valid
+        correct = (delta.sign() == self.ref_sign) & self.valid
         pending.update(iso_count=self.pair_count, iso_loss=loss.detach(), iso_rmse=mse.detach().sqrt(),
-                       iso_bias=((self.weight * error).sum() / self.weight.sum()).detach(),
-                       iso_sign_accuracy=(correct.sum() / valid.sum().clamp_min(1)).detach(),
-                       iso_sign_count=valid.sum().detach())
+                       iso_bias=((self.weight * error).sum() / self.weight_sum).detach(),
+                       iso_sign_accuracy=(correct.sum() / self.valid_count.clamp_min(1)).detach(),
+                       iso_sign_count=self.valid_count.detach())
         pending['iso_total_error'] = (delta - self.ref).detach()
         pending['iso_per_nacl_error'] = error.detach()
         return loss

@@ -289,6 +289,20 @@ KERNEL electro_back(I ids, I nat, I offsets, F H, F q, float *dq, int stride, F 
         dq[a] = v;
     }
 }
+KERNEL electro_energy(I ids, I nat, I offsets, F H, F q, float *out, int stride) {
+    int b = blockIdx.y, f = ids[b], n = nat[f];
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (i >= A) return;
+    float v = 0;
+    if (i < n) for (int j = lane; j < n; j += 32) {
+        int ti = i / 32, tj = j / 32, lo = min(ti, tj), hi = max(ti, tj);
+        int row = offsets[f] + (hi * (hi + 1) / 2 + lo) * 1024 + ((i ^ j) & 31) * 32 +
+                  (ti < tj ? j : i) % 32;
+        v += reinterpret_cast<const float4 *>(H)[row].x * q[b * A + j];
+    }
+    v = reduce(v);
+    if (!lane) out[b * A + i] = v;
+}
 // One block per center loads 32 neighbors at a time. X contains the
 // radial factors and Y the harmonics. In the adjoint, use the two
 // terms from differentiating their product along the force residual.

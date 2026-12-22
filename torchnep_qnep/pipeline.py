@@ -18,6 +18,9 @@ class PackedStep:
     def __init__(self, cache, lambdas, type_weight):
         self.cache = cache
         self.order = None
+        self.ion = None
+        self.lambda_f = float(lambdas["lambda_f"])
+        self.lambda_e = float(lambdas["lambda_e"])
         self.side = torch.cuda.Stream(device=cache.device)
         m = cache.model
         if type_weight is not None and (
@@ -41,6 +44,13 @@ class PackedStep:
     def __call__(self, ids, active, train=True, clip=None, update=None):
         c = self.cache
         m, r, g = c.model, c.rad, c.ang
+        native_ids, native_active = ids, active
+        selection = None
+        if self.ion is not None:
+            extra, selection = self.ion.packed_selection()
+            if extra is not None:
+                ids = torch.cat((ids, extra))
+                active = torch.cat((active, active.new_zeros(len(extra))))
         n = len(ids)
         rows = n * c.atoms
         dim = m.dim
@@ -181,6 +191,7 @@ class PackedStep:
         dq = arrays(n) if train else None
         dv = arrays(n, 9) if train and virial else None
         dv6 = arrays(n, 6) if train and virial else None
+        pred = c.zbl.new_zeros(rows * 3) if self.ion is not None else None
         run(
             "frame_loss",
             1,
@@ -214,9 +225,15 @@ class PackedStep:
             dv,
             dv6,
             m.b1.grad if train else None,
+            pred,
         )
         if not train:
             return stats.sum(0)
+
+        iso_grads = ()
+        if self.ion is not None:
+            df, iso_grads = self.ion.packed_gradient(native_ids, native_active, pred.view(n, c.atoms, 3), selection, self.lambda_f, self.lambda_e)
+            f.add_(df.reshape(-1))
 
         # df now occupies the original force storage. The reverse pass
         # contracts it and dV with the pair derivatives to obtain dL/dfp.
@@ -360,6 +377,9 @@ class PackedStep:
             g.capacity,
         )
         main.wait_stream(self.side)
+        for param, grad in iso_grads:
+            if grad is not None:
+                param.grad.add_(grad)
         if clip is not None:
             limit, bad, totals = clip
             count = grads.numel()

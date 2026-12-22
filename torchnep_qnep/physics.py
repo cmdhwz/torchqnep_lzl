@@ -100,14 +100,18 @@ class Physics:
         if geometry is not None and all(split == "train" and idx in self.geometry_indices
                                         for split, idx in refs + force_refs):
             refs = list(dict.fromkeys(refs + force_refs))
-            ids = torch.tensor([self.geometry_indices[idx] for _, idx in refs],
-                               dtype=torch.int32, device=geometry.device)
+            indices = [self.geometry_indices[idx] for _, idx in refs]
+            capacity = (len(refs) + 7) // 8 * 8
+            graph_cache = getattr(self, "geometry_graph", None)
+            padded_size = graph_cache[0] if graph_cache is not None and len(refs) <= graph_cache[0] else capacity
+            padded_ids = torch.tensor(indices + [indices[-1]] * (padded_size - len(indices)),
+                                      dtype=torch.int32).to(geometry.device, non_blocking=True)
+            ids = padded_ids[:len(refs)]
             params = tuple(p for p in self.pes.model.parameters() if p.requires_grad)
             if (not self.geometry_graph_attempted and params and ids.is_cuda
                     and all(p.is_cuda and p.device == ids.device and p.dtype == torch.float32 for p in params)):
                 self.geometry_graph_attempted = True
-                capacity = (len(refs) + 7) // 8 * 8
-                sample_ids = torch.cat((ids, ids[-1:].expand(capacity - len(refs))))
+                sample_ids = padded_ids
                 try:
                     def forward(graph_ids, *graph_params):
                         result = geometry.forward(graph_ids, virial=False,
@@ -126,15 +130,15 @@ class Physics:
                     self.geometry_graph = None
             graph_cache = getattr(self, "geometry_graph", None)
             if graph_cache is not None and len(refs) <= graph_cache[0]:
-                padded = torch.cat((ids, ids[-1:].expand(graph_cache[0] - len(refs))))
-                energy, force = graph_cache[1](padded, *params)
-                out = {"Etot": energy.clone(), "forces": force.clone()}
+                energy, force = graph_cache[1](padded_ids, *params)
+                out = {"Etot": energy, "forces": force}
             else:
                 out = geometry.forward(ids, virial=False)
-            energies = {ref: out["Etot"][i] for i, ref in enumerate(refs)}
+            energies = dict(zip(refs, out["Etot"].unbind(0)))
             positions = {ref: i for i, ref in enumerate(refs)}
             store = self.pes.stores["train"]
-            forces = {ref: out["forces"][positions[ref], :store.natoms[ref[1]]]
+            force_rows = out["forces"].unbind(0)
+            forces = {ref: force_rows[positions[ref]][:store.natoms[ref[1]]]
                       for ref in force_refs}
             return energies, forces
         return self.pes._predict_needed(refs, force_refs)

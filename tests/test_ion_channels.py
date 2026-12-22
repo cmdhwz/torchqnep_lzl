@@ -1,3 +1,5 @@
+from copy import copy
+
 import numpy as np
 import pytest
 import torch
@@ -91,7 +93,8 @@ def test_ii_calibration_balances_pairs(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')
-def test_all_channels_graph_and_energy_only(tmp_path):
+@pytest.mark.parametrize("mode", [2, 3])
+def test_all_channels_graph_and_energy_only(tmp_path, mode):
     atoms = [('Na', 0, 0, 0), ('Na', 2, 0, 0), ('Na', 9, 0, 0),
              ('Cl', 0, 2, 0), ('Cl', 0, 9, 0), ('O', 1, 0, 0), ('H', 10, 0, 0)]
     # Keep Na/Cl counts equal for the isocompositional energy pair.
@@ -107,7 +110,7 @@ def test_all_channels_graph_and_energy_only(tmp_path):
     (tmp_path / 'train.xyz').write_text(frame() + frame(.1, 1.))
     (tmp_path / 'pairs.xyz').write_text(frame() + frame(.02, sign=1) + frame(-.02, sign=-1))
     cfg = parse_qnep_in(str(tmp_path / 'nep.in'))
-    cfg['charge_mode'] = 2
+    cfg['charge_mode'] = mode
     frames = read_qnep_xyz(str(tmp_path / 'train.xyz'))
     device = torch.device('cuda:0')
     store = QNEPDataStore(training_structures(frames, cfg, 'compact'), device, torch.float32, cfg)
@@ -135,6 +138,8 @@ def test_all_channels_graph_and_energy_only(tmp_path):
         assert (x is None) == (y is None)
         if x is not None:
             torch.testing.assert_close(x, y, rtol=3e-3, atol=2e-5)
+
+
     batch = store.collate([0, 1])
     regular = obj.loss(np.array([0, 1]), batch, {'forces': out['forces'].reshape(-1, 3)}, 1.)
     graph = obj.graph_loss(ids, torch.ones(2, device=device), out, {}, 1.)
@@ -145,3 +150,86 @@ def test_all_channels_graph_and_energy_only(tmp_path):
         assert (x is None) == (y is None)
         if x is not None:
             torch.testing.assert_close(x, y, rtol=3e-3, atol=2e-5)
+
+    from torchnep_qnep.fast import StepGraph, objective
+    del out, energy, energy_grad, normal_grad, regular, graph, a, b
+    cache = obj.native_geometry
+    weights = dict(lambda_e=.37, lambda_f=.4, lambda_v=0., lambda_q=0.)
+    tw = torch.tensor([1., 2., 3., 4.], device=device)
+    optim = torch.optim.AdamW(params, lr=0., fused=True)
+    graph = StepGraph(cache, 2, weights, tw, 0., optim=optim, ion=obj)
+    assert graph.packed is not None
+    active = torch.ones(2, device=device)
+    loss, _ = objective(cache, ids, active, weights, tw, ion=obj)
+    expected = torch.autograd.grad(loss, params, allow_unused=True)
+    expected = [None if g is None else g.detach().clone() for g in expected]
+    del loss
+    _, bad = graph.epoch([np.array([0, 1])], optim)
+    assert not bad
+    for p, grad in zip(params, expected):
+        if grad is not None:
+            torch.testing.assert_close(p.grad, grad, rtol=3e-3, atol=2e-5)
+    obj.epoch_metrics()
+    assert obj.step == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')
+@pytest.mark.parametrize('mode', [0, 2])
+def test_packed_ion_smaller_response(mode, tmp_path):
+    pytest.importorskip('cuda.bindings.nvrtc')
+    from torchnep_qnep.fast import StepGraph, objective
+
+    atoms = [('Na', 0, 0, 0), ('Na', 2, 0, 0), ('Na', 9, 0, 0),
+             ('Cl', 0, 2, 0), ('Cl', 0, 9, 0), ('O', 1, 0, 0), ('H', 10, 0, 0)]
+    lattice = '22 0 0 0 22 0 0 0 22'
+    make_case(tmp_path, lattice, atoms)
+
+    def frame(items, shift=0., sign=0):
+        header = (f'{len(items)}\nLattice="{lattice}" '
+                  'Properties=species:S:1:pos:R:3:forces:R:3 energy=0 pbc="T T T"\n')
+        return header + ''.join(
+            f'{s} {x + (shift if i == 0 else 0)} {y} {z} {sign*.02*(i+1)} 0 0\n'
+            for i, (s, x, y, z) in enumerate(items))
+
+    static = atoms + [('Cl', 9, 2, 0)]
+    (tmp_path / 'train.xyz').write_text(frame(static) + frame(static, .1))
+    (tmp_path / 'pairs.xyz').write_text(frame(atoms) + frame(atoms, .02, 1) + frame(atoms, -.02, -1))
+    cfg = parse_qnep_in(str(tmp_path / 'nep.in'))
+    cfg['charge_mode'] = mode
+    frames = read_qnep_xyz(str(tmp_path / 'train.xyz'))
+    device = torch.device('cuda:0')
+    store = QNEPDataStore(training_structures(frames, cfg, 'compact'), device, torch.float32, cfg)
+    model = QNEPModel(cfg).to(device).float()
+    groups = ('Na-O', 'Na-H', 'Cl-O', 'Cl-H', 'Na-Na', 'Na-Cl', 'Cl-Na', 'Cl-Cl')
+    config = dict(alpha_ion=.2, alpha_shell=.3, alpha_sr=.4, alpha_lr=.5,
+                  beta_ii=.6, gamma_ii=.7, shells={k: [1.5, 2.5] for k in groups[:4]},
+                  response=dict(file='pairs.xyz', f0=.1, lr_verified=True,
+                                k_min={r: {g: .01 for g in groups} for r in ('sr', 'lr')},
+                                pairs=[dict(parent=0, plus=1, minus=2, ion=0, h=.02,
+                                            direction=[1, 0, 0])]))
+    obj = IonLoss(tmp_path / 'ion.json', config, frames, cfg, model, store, 'auto', 'compact',
+                  use_cuda=True, batch_size=2)
+    cache = obj.native_geometry
+    assert obj.joint_offset == len(frames)
+    weights = dict(lambda_e=1., lambda_f=.4, lambda_v=0., lambda_q=0.)
+    tw = torch.tensor([1., 2., 3., 4.], device=device)
+    params = [p for p in model.parameters() if p.requires_grad]
+    optim = torch.optim.AdamW(params, lr=0., fused=True)
+    with pytest.raises(ValueError, match="native geometry"):
+        StepGraph(copy(cache), 2, weights, tw, 0., optim=optim, ion=obj)
+    graph = StepGraph(cache, 2, weights, tw, 0., optim=optim, ion=obj)
+    assert graph.packed is not None
+    for order in ([0, 1], [1]):
+        ids = torch.tensor(order, device=device, dtype=torch.int32)
+        active = torch.ones_like(ids, dtype=torch.float32)
+        loss, _ = objective(cache, ids, active, weights, tw, ion=obj)
+        expected = torch.autograd.grad(loss, params, allow_unused=True)
+        expected = [None if g is None else g.detach().clone() for g in expected]
+        del loss
+        _, bad = graph.epoch([np.asarray(order)], optim)
+        assert not bad
+        for p, grad in zip(params, expected):
+            if grad is not None:
+                torch.testing.assert_close(p.grad, grad, rtol=3e-3, atol=2e-5)
+        obj.epoch_metrics()
+    assert obj.step == 2

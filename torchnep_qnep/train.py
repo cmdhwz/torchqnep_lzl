@@ -397,6 +397,11 @@ def train_qnep(config_file: str = "nep.in",
 
     auxiliary_structs = ([s.copy() for s in structs] if physics_cuda and dt == torch.float32
                          and neighbor_mode == "compact" and not cfg["charge_mode"] else None)
+    ion_structs = ([s.copy() for s in structs] if ion_options is not None
+                   and ion_options.get("response")
+                   and dev.type == "cuda" and dt == torch.float32
+                   and neighbor_mode == "compact" and accelerator != "eager"
+                   and backend == "auto" else None)
     store = QNEPDataStore(structs, dev, dt, cfg, neighbor_mode=neighbor_mode)
     store_val = (QNEPDataStore(structs_val, dev, dt, cfg,
                                neighbor_mode=neighbor_mode) if structs_val else None)
@@ -579,7 +584,8 @@ def train_qnep(config_file: str = "nep.in",
         ion = IonLoss(ion_config, ion_options, train_frames, cfg, model, store, backend, neighbor_mode,
                       step=ck.get("ion_step", 0) if resumed else 0,
                       use_cuda=accelerator != "eager" and requested_backend == "auto",
-                      batch_size=max(batch_s1, batch_s2))
+                      batch_size=max(batch_s1, batch_s2), native_structures=ion_structs)
+        ion_structs = None
         if resumed and ck.get("ion_config") == ion_options and ck.get("ion_calibration") != ion.calibration:
             raise ValueError("ion response calibration changed on restart")
         for number, stage_weights in ((1, s1), (2, s2)):
@@ -666,6 +672,8 @@ def train_qnep(config_file: str = "nep.in",
             _log("streaming CUDA: dynamic fixed-size geometry")
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             _log(f"streaming CUDA geometry unavailable ({exc})")
+
+    validation_attempted = False
 
     # Serialize exports but overlap disk I/O with the next training step.
     # Bound the queue to one model per name (best and stage transition).
@@ -767,6 +775,26 @@ def train_qnep(config_file: str = "nep.in",
                   and ((epoch + 1) % valid_interval == 0 or epoch + 1 == epochs))
         val = None
         if do_val:
+            if (not validation_attempted and val_cache is None and (physics is not None or ion is not None)
+                    and dev.type == "cuda" and dt == torch.float32 and neighbor_mode == "compact"
+                    and accelerator != "eager" and requested_backend == "auto"):
+                validation_attempted = True
+                try:
+                    from .fast import Geometry, ValidationGraph, _check_inputs, cache_bytes, evaluate
+                    with torch.cuda.device(dev):
+                        _check_inputs(model, store_val, None, batch_size)
+                        free, _ = torch.cuda.mem_get_info(dev)
+                        reusable = torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+                        estimate = cache_bytes(model, store_val, min(batch_size, store_val.n))
+                        if estimate + 2 * 2**30 > 0.9 * (free + reusable):
+                            raise ValueError("insufficient memory reserved for training scratch")
+                        val_cache = Geometry(model, store_val)
+                        validate = ValidationGraph(val_cache, batch_size, lambdas, tw_t)
+                except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    _log(f"CUDA validation unavailable; using streaming validation ({exc})")
+                    val_cache = validate = None
+                    if isinstance(exc, torch.cuda.OutOfMemoryError):
+                        torch.cuda.empty_cache()
             if validate is not None:
                 val = validate(lambdas)
             elif val_cache is not None:
@@ -923,9 +951,10 @@ def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> 
     by treating ``b1`` as the energy offset (``gpu_get_energy_shift``).
     """
     num = den = 0.0
-    for start in range(0, len(store.natoms), batch_size):
-        idx = list(range(start, min(start + batch_size, len(store.natoms))))
-        batch = store.collate(idx)
+    indices = [list(range(start, min(start + batch_size, len(store.natoms))))
+               for start in range(0, len(store.natoms), batch_size)]
+    batches = iter_collated(store, indices) if store.device.type == "cuda" else (store.collate(idx) for idx in indices)
+    for batch in batches:
         out = model.compute_properties_qnep(
             batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
             batch["batch_koff"], need_forces=False, need_virial=False,

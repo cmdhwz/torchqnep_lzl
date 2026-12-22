@@ -59,7 +59,7 @@ KERNEL charge_response(I ids, I nat, F h, F q, F coeff, float *d, float *frame) 
 KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F forces, F virial,
                   F charge, F e, F ref, F zbl, F bias, F frame, F q, F h, float *force, F vr, F va,
                   F zforce, F zvirial, F coeff, float *rows, float *de, float *dq, float *dv,
-                  float *dv6, float *bias_grad) {
+                  float *dv6, float *bias_grad, float *pred_force) {
     constexpr int width = LOSS_THREADS, warps = width / 32;
     int b = blockIdx.y, f = ids[b], n = nat[f], lane = threadIdx.x;
     float a = active[b], w = a * fw[f], ne = 0, nf = 0;
@@ -84,6 +84,8 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
             float pred = force[3 * r + k] + (NHEADS == 2 ? q[r] * h[10 * r + 1 + k] : 0.f);
             if (zforce)
                 pred += zforce[(f * A + i) * 3 + k];
+            if (pred_force)
+                pred_force[3 * r + k] = pred;
             float delta = pred - forces[(f * A + i) * 3 + k];
             sf += (delta * t) * (delta * t);
             if (de)
