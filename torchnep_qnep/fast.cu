@@ -871,7 +871,7 @@ KERNEL errors(I ids, I nat, I types, F active, F tw, F fw, F energy, F forces, F
     sf = block_sum(sf, panel);
     mag = block_sum(mag, panel + 4);
     if (!lane) {
-        float a = active[b], w = a * fw[r], de = e[b] / n - energy[r] / n,
+        float a = active[b], w = a * fw[r], de = (e[b] - energy[r]) / n,
               dq = (q[b] - charge[r]) / n;
         float sv = 0;
         if (v) {
@@ -913,7 +913,7 @@ KERNEL errors_grad(I ids, I nat, I types, F active, F tw, F fw, F energy, F forc
         }
     }
     if (!lane) {
-        de[b] = 2.f * w * grad[0] * (e[b] / n - energy[r] / n) / n;
+        de[b] = 2.f * w * grad[0] * ((e[b] - energy[r]) / n) / n;
         dq[b] = 2.f * a * grad[3] * (q[b] - charge[r]) / n / n;
     }
     if (v && lane < 9) {

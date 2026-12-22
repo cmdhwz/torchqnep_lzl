@@ -175,7 +175,7 @@ class _Ewald(nn.Module):
                 struct_idx: torch.Tensor = None, num_structures: int = 0,
                 struct_offsets: torch.Tensor = None,
                 natoms: torch.Tensor = None,
-                analytic_grads: bool = False):
+                analytic_grads: bool = False, layout=None):
         """Reciprocal-space Ewald energy and its explicit (charge-fixed) virial.
 
         ``sr = sum_i q_i cos(k.r_i)`` and ``si = -sum_i q_i sin(k.r_i)`` follow
@@ -214,10 +214,13 @@ class _Ewald(nn.Module):
         # analytic_grads removes is the SECOND autograd sweep over positions.
         # Streaming path: transfer the short metadata vectors in bulk.
         # int(cuda_tensor[s]) synchronizes the device once per structure.
-        koff_l = batch_koff.tolist()
-        natoms_l = [int(n) for n in natoms.tolist()]
-        table_offsets = ktab_off.tolist()
-        atom_offsets = struct_offsets.tolist()
+        if layout is not None:
+            koff_l, natoms_l, table_offsets, atom_offsets = layout
+        else:
+            koff_l = batch_koff.tolist()
+            natoms_l = [int(n) for n in natoms.tolist()]
+            table_offsets = ktab_off.tolist()
+            atom_offsets = struct_offsets.tolist()
         # Structures that share a cell share their k-table (``ktab_off`` is
         # deduplicated per cell in the data store), so they are evaluated as
         # ONE group: a single (n_g, K) phase matrix and ~25 kernels instead of
@@ -348,6 +351,10 @@ class QNEPModel(NEPModel):
         ``charge_mode`` (0, 2 or 3).
     """
 
+    @property
+    def forward_reference(self):
+        return None if getattr(self, "_centered_reference", False) else self.energy_reference
+
     CHARGE_MODE_NAME = {0: "nep", 2: "qnep2", 3: "qnep3"}
 
     def __init__(self, config: dict):
@@ -429,15 +436,20 @@ class QNEPModel(NEPModel):
         w0s = torch.stack([n.w0 for n in self.fitting_nets])      # (T, D, H)
         b0s = torch.stack([n.b0 for n in self.fitting_nets])      # (T, H)
         w1s = torch.stack([n.w1 for n in self.fitting_nets])      # (T, 2, H)
-        oh = torch.nn.functional.one_hot(at, T).to(q_scaled.dtype)  # (N, T)
-        W0 = (oh @ w0s.reshape(T, -1)).view(-1, self.dim, self.num_neurons)
-        B0 = oh @ b0s
-        W1 = (oh @ w1s.reshape(T, -1)).view(-1, 2 if self.charge_mode else 1, self.num_neurons)
+        if torch.is_inference_mode_enabled():
+            W0 = w0s.index_select(0, at)
+            B0 = b0s.index_select(0, at)
+            W1 = w1s.index_select(0, at).view(-1, 2 if self.charge_mode else 1, self.num_neurons)
+        else:
+            oh = torch.nn.functional.one_hot(at, T).to(q_scaled.dtype)  # (N, T)
+            W0 = (oh @ w0s.reshape(T, -1)).view(-1, self.dim, self.num_neurons)
+            B0 = oh @ b0s
+            W1 = (oh @ w1s.reshape(T, -1)).view(-1, 2 if self.charge_mode else 1, self.num_neurons)
 
         h = torch.tanh(torch.bmm(q_scaled.unsqueeze(1), W0).squeeze(1) - B0)
         w1_e = W1[:, 0]
         if not self.charge_mode:
-            energy = (h * w1_e).sum(-1) - self.b1
+            energy = (h * w1_e).sum(-1)
             fp = None
             if need_forces:
                 slope = w1_e * (1.0 - h * h)
@@ -447,21 +459,17 @@ class QNEPModel(NEPModel):
         Ei = (h * w1_e).sum(-1)
         qi = (h * w1_q).sum(-1)
         if not need_forces:
-            return Ei - self.b1, qi, None, None, w1_e, w1_q
+            return Ei, qi, None, None, w1_e, w1_q
         # d(E_i)/d(descr) and d(q_i)/d(descr), each (N, dim), q_scaler absorbed
         Fp = torch.bmm(W0, (w1_e * (1.0 - h * h)).unsqueeze(-1)).squeeze(-1)
         qp = torch.bmm(W0, (w1_q * (1.0 - h * h)).unsqueeze(-1)).squeeze(-1)
         Fp = Fp * self.q_scaler
         qp = qp * self.q_scaler
-        # GPUMD writes the energy as  E = sum F - b1  (a global output bias
-        # shared by all types); the sign matters both for the exported model
-        # and for the analytic b1 update in the trainer.
-        Ei = Ei - self.b1
         return Ei, qi, qp, Fp, w1_e, w1_q
 
     def compute_properties_qnep(self, batch, ktab, ktab_off, batch_kidx,
                                 batch_koff, need_forces=True,
-                                need_virial=False, backend="auto"):
+                                need_virial=False, backend="auto", relative_energy=False):
         """Energy / forces / virial / charges for one collated batch.
 
         ``backend`` selects TorchNEP's type-pair contraction (see
@@ -536,7 +544,7 @@ class QNEPModel(NEPModel):
             electro = self.ewald(
                 pos_w, q_elec, ktab, ktab_off, batch_kidx, batch_koff,
                 struct_idx, num_structures, batch["struct_offsets"],
-                batch["natoms"], analytic_grads=need_forces)
+                batch["natoms"], analytic_grads=need_forces, layout=batch.get("_ewald_layout"))
             E_elec, W_elec = electro[:2]
             if need_forces:
                 D_real, F_elec = electro[2:]
@@ -544,7 +552,7 @@ class QNEPModel(NEPModel):
                 Fp_eff = Fp + qp * (D_real - mean[struct_idx]).unsqueeze(-1)
 
         # ---------------- short-range + ZBL terms ----------------
-        Ei_total = Ei
+        Ei_total = Ei if relative_energy else Ei - self.b1
         if self.zbl is not None:
             e_zbl, g_zbl = ops.compute_zbl_pair(
                 batch["atom_types"], batch["pair_i_ang"], batch["pair_j_ang"],
@@ -602,18 +610,16 @@ class QNEPModel(NEPModel):
         else:
             Etot = torch.zeros(num_structures, dtype=dtype, device=device)
             Etot.scatter_add_(0, struct_idx, Ei_total)
-        # GPUMD: E = sum_i F_i(D_i) + sum_i energy_reference[type_i] - b1
-        # (the network learns the residual; energy_reference carries the
-        # per-element offset, so the two are ADDED).
-        e_ref = self.energy_reference[batch["atom_types"]]
-        # Sum the large per-element offsets in double precision, as in GPUMD.
-        if fixed and dtype == torch.float32 and device.type == "cuda":
-            Etot = Etot + e_ref.view(num_structures, fixed).sum(1)
-        elif getattr(self, "physics_fp32", False):
-            Etot = Etot + e_ref.new_zeros(num_structures).scatter_add_(0, struct_idx, e_ref)
-        else:
-            ref_sum = e_ref.new_zeros(num_structures, dtype=torch.float64)
-            Etot = Etot + ref_sum.scatter_add_(0, struct_idx, e_ref.double()).to(dtype)
+        reference = None if relative_energy else self.forward_reference
+        if reference is not None:
+            e_ref = reference[batch["atom_types"]]
+            if fixed and dtype == torch.float32 and device.type == "cuda":
+                Etot = Etot + e_ref.view(num_structures, fixed).sum(1)
+            elif getattr(self, "physics_fp32", False):
+                Etot = Etot + e_ref.new_zeros(num_structures).scatter_add_(0, struct_idx, e_ref)
+            else:
+                ref_sum = e_ref.new_zeros(num_structures, dtype=torch.float64)
+                Etot = Etot + ref_sum.scatter_add_(0, struct_idx, e_ref.double()).to(dtype)
         Etot = Etot + E_elec
 
         return {"Ei": Ei_total, "Etot": Etot, "q": qi, "E_elec": E_elec,

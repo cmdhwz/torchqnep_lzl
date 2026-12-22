@@ -5,7 +5,7 @@ from itertools import product
 import numpy as np
 import torch
 
-from .data import QNEPDataStore, read_qnep_xyz, training_structures
+from .data import QNEPDataStore, ValidationBatches, read_qnep_xyz, training_structures
 from .ion_groups import cluster_masks, cluster_values
 
 _GROUPS = ("Na-O", "Na-H", "Cl-O", "Cl-H")
@@ -28,7 +28,78 @@ def _ratios(config, key, defaults):
     return values
 
 
+def _group_weights(config, device, dtype):
+    rows = [config.get(key + "_group_weights", {}) for key in ("sr", "lr")]
+    values = [row.get(name, 1.) for groups in (_GROUPS, _II) for row in rows for name in groups]
+    if all(x == 1 for x in values):
+        return None
+    return torch.tensor(values, device=device, dtype=dtype)
+
+
+def _weighted_responses(error, counts, scale, weights):
+    # Each four-column block has its own normalization. II counts represent pairs.
+    counts = torch.cat((counts[:8], counts[8:].round())) if counts.numel() > 8 else counts
+    w = (weights[:counts.numel()] * (counts > 0)).view(-1, 4)
+    denom = w.sum(1)
+    mse = scale * error / (3 * counts.clamp_min(1))
+    return (w * mse.view(-1, 4)).sum(1) / torch.where(denom > 0, denom, 1.)
+
+
+def _fixed_response(counts, lengths, weights):
+    # A rotating pool can be folded only if every choice has the same counts.
+    pools = counts.split(lengths)
+    if not all(torch.equal(pool, pool[:1].expand_as(pool)) for pool in pools):
+        return None
+    total = torch.stack([pool[0] for pool in pools]).sum(0)
+    if total.numel() > 8:
+        total[8:] = total[8:].round()
+    active = (total > 0).to(total.dtype)
+    if weights is not None:
+        active *= weights[:total.numel()]
+    active = active.view(-1, 4)
+    denom = active.sum(1)
+    return 3 * total.clamp_min(1), active, torch.where(denom > 0, denom, 1.)
+
+
+def _pairs(pairs):
+    """Allow one parent/ion with several ordered, explicitly labelled displacements."""
+    for pair in pairs:
+        if "directions" not in pair:
+            yield pair
+            continue
+        entries = pair["directions"]
+        if (not isinstance(entries, list) or not entries or
+                any(k in pair for k in ("plus", "minus", "direction"))):
+            raise ValueError("Expected directions instead of individual endpoints")
+        common = {k: v for k, v in pair.items() if k != "directions"}
+        seen = set()
+        for item in entries:
+            if (not isinstance(item, dict) or not {"plus", "minus", "direction"} <= item.keys()
+                    or set(item) - {"plus", "minus", "direction", "h", "targets"}):
+                raise ValueError("Invalid directions entry")
+            expanded = {**common, **item}
+            ids = [expanded.get(k) for k in ("parent","plus","minus")]
+            if (any(type(i) is not int or i < 0 for i in ids) or len(set(ids)) != 3
+                    or type(expanded.get("ion")) is not int or type(expanded.get("h")) not in (int, float)):
+                raise ValueError("Invalid multi-direction indices")
+            u = np.asarray(item["direction"], dtype=float)
+            if u.shape != (3,) or not np.isclose(u @ u, 1., atol=1e-6, rtol=0):
+                raise ValueError("Expected a unit direction")
+            axis = tuple(np.round(u, 8))
+            key = (_positive(expanded.get("h")), min(axis, tuple(-x for x in axis)))
+            if key in seen:
+                raise ValueError("Repeated central-difference axis and step")
+            seen.add(key)
+            yield expanded
+
+
 def resolve_weights(config):
+    for key in ("sr_group_weights", "lr_group_weights"):
+        row = config.get(key, {})
+        if (not isinstance(row, dict) or set(row) - set(_GROUPS + _II) or
+                any(type(x) not in (int, float) or not 0 <= x <= np.finfo(np.float32).max / 4
+                    for x in row.values())):
+            raise ValueError(f"{key} requires nonnegative finite directed pair weights")
     legacy = config.get("weights", {})
     overrides = config.get("effective_weights", {})
     if not isinstance(legacy, dict) or set(legacy) - set(_TERMS):
@@ -117,6 +188,12 @@ class IonLoss:
         self.records, self.n = {}, 0
         response = config.get("response")
         self.weights = resolve_weights(config)
+        self.group_weights = _group_weights(config, self.device, self.dtype)
+        self.detail = None
+        self.direction_summary = []
+        if validation and "detail_radii" in response:
+            from .response_detail import ResponseDetail
+            self.detail = ResponseDetail(response["detail_radii"])
         logs = config.get("log_only", [])
         if not isinstance(logs, list) or any(k not in _CHANNELS for k in logs):
             raise ValueError("log_only must list response channels")
@@ -232,6 +309,7 @@ class IonLoss:
                 self.pool_offsets = torch.tensor(np.cumsum([0] + lengths[:-1]), device=self.device, dtype=torch.long)
                 masks, refs = torch.stack(masks), torch.stack(refs)
                 counts = masks.sum(1)
+                self.fixed_response = _fixed_response(counts, lengths, self.group_weights)
                 norm = (masks * refs.square().sum(-1, keepdim=True)).sum(1)
                 self.pool_table = (torch.tensor(ids, device=self.device, dtype=torch.int32),
                                    torch.tensor(hs, device=self.device, dtype=self.dtype),
@@ -273,7 +351,8 @@ class IonLoss:
         ss, count = np.zeros(4*len(terms)), np.zeros(4*len(terms), dtype=int)
         train = self.channels - self.logged
         r_sr = _positive(spec.get("r_sr", 5.5))
-        for pair in spec["pairs"]:
+        axes = {}
+        for pair in _pairs(spec["pairs"]):
             ids = [pair[k] for k in ("parent", "plus", "minus")]
             if (any(type(i) is not int or not 0 <= i < len(frames) for i in ids)
                     or len(set(ids)) != 3 or used.intersection(ids[1:])):
@@ -320,11 +399,17 @@ class IonLoss:
             if len(terms) == 4:
                 # One unit of mass per nonempty II pair, independent of its ion count.
                 masks[:, 8:] /= np.maximum(1, masks[:, 8:].sum(0))
+            axes.setdefault((ids[0], j), []).append(u)
+            if self.detail is not None:
+                self.detail.add(len(endpoints), pos - pos[j], masks, cell, self.device, self.dtype)
             ref = (plus["forces"] - minus["forces"]) / (2*h)
             ss += masks.T @ np.sum(ref**2, axis=1)
             count += masks.sum(0).round().astype(int)
             self.pools.setdefault(names[j], []).append((len(endpoints), h, masks, ref))
             endpoints.extend((plus, minus))
+        self.direction_summary = [
+            dict(parent=i, ion=j, directions=len(v), rank=int(np.linalg.matrix_rank(v, tol=1e-6)))
+            for (i, j), v in axes.items()]
         f0 = 1. if validation else _positive(spec.get("f0", 0))
         scale = np.zeros_like(ss)
         for k, term in enumerate(terms):
@@ -401,7 +486,16 @@ class IonLoss:
             self._responses(values, err, counts)
         return values
 
-    def _responses(self, values, err, counts):
+    def _responses(self, values, err, counts, fixed=None):
+        if fixed is not None:
+            divisor, active, denom = fixed
+            mse = (self.scale * err / divisor).view(-1, 4)
+            values.update(zip(_CHANNELS.values(), ((active * mse).sum(1) / denom).unbind()))
+            return
+        if self.group_weights is not None:
+            combined = _weighted_responses(err, counts, self.scale, self.group_weights)
+            values.update(zip(_CHANNELS.values(), combined.unbind()))
+            return
         values["sr"], values["lr"] = _response_values(err[:8], counts[:8], self.scale[:8])
         if len(err) > 8:
             values["sr_ii"], values["lr_ii"] = _response_values(err[8:], counts[8:].round(), self.scale[8:])
@@ -467,7 +561,7 @@ class IonLoss:
             err, cross = masks.transpose(1, 2).bmm(stats).sum(0).T
             norm, counts = pair_norm.sum(0), pair_counts.sum(0)
             pending.update(response_counts=counts.detach(), sse=err.detach(), cross=cross.detach(), norm=norm.detach())
-            self._responses(values, err, counts)
+            self._responses(values, err, counts, getattr(self, "fixed_response", None))
         total = self._total(values, pending, parameters, lambda_f, lambda_e)
         # One masked accumulation for all diagnostics, including per-pair Iso errors.
         self.graph_pending = torch.cat([v.detach().reshape(-1) for v in pending.values()])
@@ -503,6 +597,10 @@ class IonLoss:
             if self.graph_records:
                 self.graph_buffer.zero_()
         data = self.records
+        if data and next(iter(data.values())).is_cuda:
+            flat = torch.cat([v.reshape(-1) for v in data.values()]).cpu()
+            parts = flat.split([v.numel() for v in data.values()])
+            data = {k: x.view_as(v) for (k, v), x in zip(data.items(), parts)}
         result = {k: float(v / self.n) for k, v in data.items() if v.ndim == 0}
         for k in ("iso_total_error", "iso_per_nacl_error"):
             if k in data:
@@ -524,30 +622,78 @@ class IonLoss:
     def validation_metrics(self, batch_size):
         if type(batch_size) is not int or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
-        pairs = [pair for pool in self.pools.values() for pair in pool]
-        self.records, self.n = {}, 0
-        with torch.no_grad():
+        if getattr(self, "validation_size", None) != batch_size:
+            pairs = [pair for pool in self.pools.values() for pair in pool]
+            self.validation_geometry = None
+            self.validation_batches = None
+            if getattr(self, "validation_cuda", False) and pairs:
+                self.validation_geometry = self._cache(self.responses, 2*min(batch_size, len(pairs)), True)
+            if self.validation_geometry is None:
+                self.validation_batches = ValidationBatches(self.responses)
+            self.validation_plan = []
             for start in range(0, len(pairs), batch_size):
                 selected = pairs[start:start + batch_size]
                 ids = [i for idx, *_ in selected for i in (idx, idx + 1)]
-                batch = self.responses.collate(ids)
-                force = self.model.compute_properties_qnep(
-                    batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
-                    batch["batch_koff"], need_forces=True, need_virial=False,
-                    backend=self.backend)["forces"]
-                chunks = force.split([self.responses.natoms[i] for i in ids])
-                for i, (_, h, masks, ref) in enumerate(selected):
+                sizes = [self.responses.natoms[i] for i in ids]
+                if self.validation_geometry is not None:
+                    ids = torch.tensor(ids, device=self.device, dtype=torch.int32)
+                self.validation_plan.append((selected, ids, sizes))
+            self.validation_size = batch_size
+        self.records, self.n = {}, 0
+        with torch.no_grad():
+            for selected, ids, sizes in self.validation_plan:
+                if self.validation_geometry is not None:
+                    force = self.validation_geometry.forward(ids, virial=False)["forces"]
+                    chunks = [row[:n] for row, n in zip(force.unbind(), sizes)]
+                else:
+                    batch = self.validation_batches(ids)
+                    force = self.model.compute_properties_qnep(
+                        batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
+                        batch["batch_koff"], need_forces=True, need_virial=False,
+                        backend=self.backend)["forces"]
+                    chunks = force.split(sizes)
+                for i, (idx, h, masks, ref) in enumerate(selected):
                     pred = (chunks[2*i] - chunks[2*i+1]) / (2*h)
+                    if self.detail is not None:
+                        self.detail.accumulate(idx, pred, ref)
                     stats = masks.T @ torch.stack(((pred-ref).square().sum(1),
                         (pred*ref).sum(1), ref.square().sum(1), torch.ones_like(ref[:, 0])), 1)
-                    for key, value in zip(("sse", "cross", "norm", "response_counts"), stats.T):
-                        self.records[key] = self.records.get(key, 0) + value
+                    if self.n:
+                        totals.add_(stats)
+                    else:
+                        totals = stats
                     self.n += 1
-        return self.epoch_metrics()
+        if self.n:
+            self.records = dict(zip(("sse", "cross", "norm", "response_counts"), totals.T))
+        result = self.epoch_metrics()
+        if self.detail is not None:
+            result["detail"] = self.detail.finish()
+        if "response_counts" in result:
+            result["by_channel"] = response_groups(result, self.channels)
+        return result
 
 
-def validation_response(path, spec, cfg, model, store_val, backend, neighbor_mode):
+def response_groups(result, channels):
+    """Name response mask columns and distinguish unobserved groups from zero error."""
+    groups = {}
+    for i, (label, term) in enumerate(_CHANNELS.items()):
+        if term not in channels:
+            continue
+        groups[label] = {}
+        for j, pair in enumerate(_II if term.endswith("_ii") else _GROUPS):
+            idx = 4*i + j
+            groups[label][pair] = dict(atoms=int(result["response_counts"][idx]),
+                                       rmse=result["response_rmse"][idx],
+                                       relative=result["response_relative"][idx],
+                                       slope=result["slope"][idx])
+    return groups
+
+
+def validation_response(path, spec, cfg, model, store_val, backend, neighbor_mode, use_cuda=False):
     if not spec.get("channels"):
         raise ValueError("Validation channels must not be empty")
-    return IonLoss(path, dict(log_only=spec["channels"], response=spec), [], cfg,
-                   model, store_val, backend, neighbor_mode, validation=True)
+    val = IonLoss(path, dict(log_only=spec["channels"], response=spec), [], cfg,
+                  model, store_val, backend, neighbor_mode, validation=True)
+    val.validation_cuda = (use_cuda and val.device.type == "cuda" and val.dtype == torch.float32
+                           and neighbor_mode == "compact")
+    return val

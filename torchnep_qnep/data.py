@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 import re
+import shlex
 
 import numpy as np
 import torch
@@ -28,12 +29,13 @@ from .model import _Ewald
 # ---------------------------------------------------------------------------
 # xyz reading (adds the qNEP 'charge=' label on top of TorchNEP's reader)
 # ---------------------------------------------------------------------------
-def read_qnep_xyz(path: str, energy_key: str = "energy") -> List[Dict]:
+def read_qnep_xyz(path: str, energy_key: str = "energy", residual_metadata: bool = False) -> List[Dict]:
     """Read extxyz and attach the structure-total ``charge`` (default 0)."""
     frames = read_xyz(path, energy_key=energy_key)
     with open(path) as f:
         lines = f.read().splitlines()
     charges: List[float] = []
+    metadata = []
     i = 0
     while i < len(lines):
         if not lines[i].strip():
@@ -42,6 +44,9 @@ def read_qnep_xyz(path: str, energy_key: str = "energy") -> List[Dict]:
         natoms = int(lines[i].split()[0])
         comment = lines[i + 1] if i + 1 < len(lines) else ""
         charges.append(_extract_charge(comment))
+        if residual_metadata:
+            fields = dict(token.split("=", 1) for token in shlex.split(comment) if "=" in token)
+            metadata.append({k: fields[k] for k in ("pressure_nominal_GPa", "config_type", "case_id") if k in fields})
         i += natoms + 2
     if len(charges) != len(frames):
         raise RuntimeError(
@@ -49,6 +54,9 @@ def read_qnep_xyz(path: str, energy_key: str = "energy") -> List[Dict]:
             f"block headers — file may be malformed")
     for frame, q in zip(frames, charges):
         frame["charge"] = q
+    if residual_metadata:
+        for frame, meta in zip(frames, metadata):
+            frame.update(meta)
     return frames
 
 
@@ -95,6 +103,32 @@ class KTableCache:
         return (torch.from_numpy(np.concatenate(self.tables)).to(device=device,
                                                                  dtype=dtype),
                 list(self.num_k))
+
+
+class ValidationBatches:
+    """Retain a bounded prefix of immutable validation inputs, never predictions."""
+
+    def __init__(self, store, limit=64 * 2**20):
+        self.store = store
+        self.batches = {}
+        self.remaining = limit
+        if store.device.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(store.device)
+            self.remaining = min(limit, max(0, free - 768 * 2**20) // 8)
+
+    def __call__(self, ids):
+        key = tuple(ids)
+        if key in self.batches:
+            return self.batches[key]
+        batch = self.store.collate(ids)
+        if self.remaining:
+            size = sum(v.untyped_storage().nbytes() for v in batch.values() if torch.is_tensor(v))
+            if 0 < size <= self.remaining:
+                self.batches[key] = batch
+                self.remaining -= size
+            else:
+                self.remaining = 0
+        return batch
 
 
 class QNEPDataStore(StreamDataStore):
@@ -153,16 +187,15 @@ class QNEPDataStore(StreamDataStore):
         indices = staged["idx_t"].tolist()
 
         dev = self.device
-        batch["struct_offsets"] = torch.tensor(
-            np.concatenate([[0], np.cumsum(self._nat[indices])[:-1]]),
-            dtype=torch.int64, device=dev)
+        natoms = self._nat[indices]
+        offsets = np.concatenate([[0], np.cumsum(natoms)[:-1]])
+        batch["struct_offsets"] = torch.from_numpy(offsets).to(dev, non_blocking=True)
         if not self.has_charge_flag:
             batch.update(ktab=None, ktab_off=None, batch_kidx=None, batch_koff=None,
                          charge=torch.zeros(len(indices), dtype=self.dtype, device=dev))
             return batch
-        batch["batch_koff"] = torch.tensor(
-            [self.num_k[self.kids[i]] for i in indices],
-            dtype=torch.int64, device=dev)
+        counts = [int(self.num_k[self.kids[i]]) for i in indices]
+        batch["batch_koff"] = torch.tensor(counts, dtype=torch.int64).to(dev, non_blocking=True)
         # k-table slice per distinct CELL (not per frame).
         # ``ktab_off[s]`` is the offset of structure s's table inside this
         # batch's ``ktab``; structures with the same cell therefore share one
@@ -182,7 +215,9 @@ class QNEPDataStore(StreamDataStore):
             offs.append(seen[kid])
         batch["ktab"] = (torch.cat(sel) if sel else
                          torch.zeros(0, 4, device=dev))
-        batch["ktab_off"] = torch.tensor(offs, dtype=torch.int64, device=dev)
+        batch["ktab_off"] = torch.tensor(offs, dtype=torch.int64).to(dev, non_blocking=True)
+        # Ewald grouping needs the host integers we just used to build the batch.
+        batch["_ewald_layout"] = (counts, natoms.tolist(), offs, offsets.tolist())
         # ``batch_kidx`` used to be a (max_nk, N) int64 table of per-column atom
         # indices -- 144 MB per batch at the 5 A cutoff (1943 k-vectors x 9273
         # atoms) copied host->device every step, purely so the Ewald could
@@ -191,7 +226,7 @@ class QNEPDataStore(StreamDataStore):
         # The key is kept as ``None`` so older call sites stay compatible.
         batch["batch_kidx"] = None
         batch["charge"] = torch.tensor(
-            [self.charge[i] for i in indices], dtype=self.dtype, device=dev)
+            [self.charge[i] for i in indices], dtype=self.dtype).to(dev, non_blocking=True)
         return batch
 
 

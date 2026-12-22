@@ -14,6 +14,8 @@ set, so the user's existing plotting scripts (``plot_nep_results.py``,
 from __future__ import annotations
 
 import os
+import json
+import heapq
 import numpy as np
 import torch
 
@@ -106,15 +108,105 @@ def _write_rows(path, data):
             stream.write((fmt * len(block)) % tuple(block.ravel().tolist()))
 
 
+def _write_residual_report(store, r, out_dir, split, top_k, frames):
+    if type(top_k) is not int or top_k <= 0:
+        raise ValueError("residual_top_k must be a positive integer")
+    if frames is None or len(frames) != len(store.natoms):
+        raise ValueError("residual_frames must contain one frame per structure")
+    groups = {"pressure_nominal_GPa": {}, "config_type": {}}
+    elements, hardest_e, hardest_f = {}, [], []
+    offset = 0
+    for i, (n, frame) in enumerate(zip(store.natoms, frames)):
+        n = int(n)
+        e = float(r["E_pred"][i] - r["E_ref"][i]) if store.has_energy_flag[i] else None
+        f = (r["F_pred"][offset:offset+n] - r["F_ref"][offset:offset+n]) if r["F_pred"] is not None and store.has_forces_flag[i] else None
+        offset += n
+        if e is not None and not np.isfinite(e) or f is not None and not np.isfinite(f).all():
+            raise ValueError("non-finite residual")
+        item = {"index": i}
+        if "case_id" in frame:
+            item["case_id"] = frame["case_id"]
+        if e is not None:
+            heapq.heappush(hardest_e, (abs(e), i, item))
+            if len(hardest_e) > top_k:
+                heapq.heappop(hardest_e)
+        if f is not None:
+            heapq.heappush(hardest_f, (float(np.sqrt(np.mean(f*f))), i, item))
+            if len(hardest_f) > top_k:
+                heapq.heappop(hardest_f)
+        element_bins = [elements]
+        for key, bins in groups.items():
+            if key in frame:
+                label = str(frame[key])
+                if key == "pressure_nominal_GPa":
+                    try:
+                        pressure = float(label)
+                    except ValueError:
+                        pass  # Keep named groups such as "unknown".
+                    else:
+                        label = str(int(pressure)) if pressure.is_integer() else str(pressure)
+                entry = bins.setdefault(label, [0.0, 0, 0.0, 0, {}])
+                if e is not None:
+                    entry[0] += e*e
+                    entry[1] += 1
+                if f is not None:
+                    entry[2] += float(np.sum(f*f))
+                    entry[3] += f.size
+                    element_bins.append(entry[4])
+        if f is not None:
+            species = np.asarray(frame["species"])
+            for name in np.unique(species):
+                squared = np.square(f[species == name])
+                total = float(squared.sum())
+                z = float(squared[:, 2].sum())
+                xy = float(squared[:, :2].sum())
+                for target in element_bins:
+                    stats = target.setdefault(str(name), [0.0, 0, 0.0, 0.0])
+                    stats[0] += total
+                    stats[1] += len(squared)
+                    stats[2] += z
+                    stats[3] += xy
+
+    def overall(total, n, z, xy):
+        return {"rmse": float(np.sqrt(total/(3*n))), "components": 3*n}
+
+    def directions(total, n, z, xy):
+        return {"rmse_z": float(np.sqrt(z/n)), "components_z": n,
+                "rmse_xy": float(np.sqrt(xy/(2*n))), "components_xy": 2*n}
+
+    def group_summary(e2, ne, f2, nf, by_element):
+        return {"energy_rmse": float(np.sqrt(e2/ne)) if ne else None, "energy_frames": ne,
+                "force_rmse": float(np.sqrt(f2/nf)) if nf else None, "force_components": nf,
+                "force_by_element": {k: {**overall(*v), **directions(*v)}
+                                     for k, v in by_element.items()}}
+
+    result = {"force_by_element": {k: overall(*v) for k, v in elements.items()},
+              "force_directions_by_element": {k: directions(*v) for k, v in elements.items()},
+              "groups": {key: {k: group_summary(*v) for k, v in bins.items()}
+                         for key, bins in groups.items()},
+              "hardest_energy": [dict(item, error=error) for error, _, item in sorted(hardest_e, reverse=True)],
+              "hardest_force": [dict(item, error=error) for error, _, item in sorted(hardest_f, reverse=True)]}
+    with open(os.path.join(out_dir, f"residual_{split}.json"), "w", encoding="utf-8") as stream:
+        json.dump(result, stream, indent=2, allow_nan=False)
+
+
 def write_parity_files(model: QNEPModel, store, out_dir: str, split: str,
-                       lambdas: dict, batch_size: int = 8, cached_outputs=None) -> dict:
+                       lambdas: dict, batch_size: int = 8, cached_outputs=None,
+                       residual_top_k=None, residual_frames=None) -> dict:
     """Write ``*_{split}.out`` files (GPUMD layout) and return RMSEs."""
     r = (_forward_all(model, store, batch_size) if cached_outputs is None
          else _cached_predictions(store, cached_outputs))
     os.makedirs(out_dir, exist_ok=True)
 
-    np.savetxt(os.path.join(out_dir, f"energy_{split}.out"),
-               np.stack([r["E_pred"], r["E_ref"]], axis=1), fmt="%.10f")
+    if residual_top_k is not None:
+        _write_residual_report(store, r, out_dir, split, residual_top_k, residual_frames)
+    energy = np.stack([r["E_pred"], r["E_ref"]], axis=1)
+    if hasattr(store, "energy_offsets"):
+        energy = energy.astype(np.float64)
+        offset = store.energy_offsets / np.asarray(store.natoms)
+        energy[:, 0] += offset
+        energy[:, 1] += offset * np.asarray(store.has_energy_flag)
+    np.savetxt(os.path.join(out_dir, f"energy_{split}.out"), energy, fmt="%.10f")
     if model.charge_mode:
         _write_rows(os.path.join(out_dir, f"charge_{split}.out"), r["q"])
     if r["F_pred"] is not None:

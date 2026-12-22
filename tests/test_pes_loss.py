@@ -41,6 +41,46 @@ def test_real_qnep_prediction_and_gradients(mode, dtype):
                                torch.autograd.grad(expected, parameter)[0])
 
 
+def test_energy_difference_cancellation_and_gradients():
+    from torchnep_qnep.pes_loss import energy_difference
+    a = torch.tensor([1.e8, 1.], requires_grad=True)
+    b = torch.tensor([1.e8, 2.], requires_grad=True)
+    assert (a.sum() - b.sum()).item() == 0.
+    delta = energy_difference(a, b)
+    assert delta.item() == -1
+    ga, gb = torch.autograd.grad(delta, (a, b))
+    torch.testing.assert_close(ga, torch.ones_like(a))
+    torch.testing.assert_close(gb, -torch.ones_like(b))
+    assert energy_difference(a, b[:1]).item() == (a.sum() - b[:1].sum()).item()
+    assert energy_difference(3., 2.) == 1
+
+
+@pytest.mark.parametrize("mode", [0, 2, 3])
+def test_pairwise_real_eager_prediction(mode):
+    from torchnep_qnep.data import QNEPDataStore, training_structures
+    from torchnep_qnep.model import QNEPModel
+    cfg = dict(type_names=["C"], num_types=1, charge_mode=mode, cutoff_radial=4.,
+               cutoff_angular=3.5, n_max_radial=1, n_max_angular=1,
+               basis_size_radial=2, basis_size_angular=2, neuron=4, l_max=[2, 2, 0])
+    frames = [dict(natoms=2, species=["C", "C"], cell=np.eye(3)*8,
+                   positions=np.array([[0., 0., 0.], [1.4, 0., 0.]]),
+                   energy=0., forces=np.zeros((2, 3)), charge=0.)]
+    store = QNEPDataStore(training_structures(frames, cfg, "compact"), torch.device("cpu"), torch.float32, cfg)
+    model = QNEPModel(cfg).float()
+    model._centered_reference = True
+    pes = PESLoss.__new__(PESLoss)
+    pes.model, pes.backend, pes.stores, pes.pairwise_energy = model, "auto", {"train": store}, True
+    batch = store.collate([0])
+    energy, _ = pes._predict_batch("train", [0], batch, False)
+    direct = model.compute_properties_qnep(batch, batch["ktab"], batch["ktab_off"],
+        batch["batch_kidx"], batch["batch_koff"], need_forces=False, need_virial=False, backend="auto")
+    actual = energy["train", 0].sum()
+    torch.testing.assert_close(actual, direct["Etot"][0])
+    parameter = model.fitting_nets[0].w0
+    torch.testing.assert_close(torch.autograd.grad(actual, parameter)[0],
+                               torch.autograd.grad(direct["Etot"][0], parameter)[0])
+
+
 class Store:
     def __init__(self, energies, dtype=torch.float64):
         self.predicted = energies
@@ -192,6 +232,11 @@ def test_projection_only_evaluation(tmp_path):
                          displacement_template_60=[[1, 0, 0]],
                          displacement_template_150=[[0, 1, 0]])
     loss = setup_loss(tmp_path, change, forces=True)
+    train, valid = loss.stores["train"], loss.stores["valid"]
+    for _, idx in loss._refs(loss.groups[0]):
+        train.energy[idx] = None
+        train.has_energy_flag[idx] = False
+    loss = PESLoss(tmp_path / "config.json", Model(), train, valid, "auto")
     result = loss.evaluate("train")
     row = next(row for row in result["metrics"] if row["group_id"] == loss.groups[0]["group_id"])
     assert set(row["pred"]) == {"proj"}
@@ -265,5 +310,64 @@ def test_reference_energy_cache_handles_missing_labels(tmp_path):
     train.has_energy_flag.append(False)
     train.n += 1
     loss = PESLoss(tmp_path / "config.json", Model(torch.float32), train, valid, "auto")
-    assert loss._energy_refs["train"].dtype == torch.float32
-    assert loss._energy_refs["train"][-1] == 0
+    assert loss._reference_energy_diffs[loss.groups[0]["group_id"]]["uang"].dtype == torch.float32
+
+
+def test_large_reference_baseline_preserves_pes_gaps(tmp_path):
+    original = setup_loss(tmp_path, dtype=torch.float32)
+    train, valid = original.stores["train"], original.stores["valid"]
+    train.energy[:4] = [60000.001, 60000.0, 60000.0004, 60000.0001]
+    loss = PESLoss(tmp_path / "config.json", Model(torch.float32), train, valid, "auto")
+    group = loss.groups[0]
+    energies = {ref: torch.tensor(0., dtype=torch.float32) for ref in loss._refs(group)}
+    pred, ref = loss._from_predictions(group, energies, {})
+    assert ref["uang"].item() == pytest.approx(1., abs=1e-5)
+    assert ref["coop"].item() == pytest.approx(.7, abs=1e-5)
+    losses = loss.losses_from_predictions({"ang": [group], "coop": [group]}, energies, {})
+    assert losses["ang"].item() == pytest.approx(.25, abs=1e-5)
+    assert losses["coop"].item() == pytest.approx(.1225, abs=1e-5)
+
+
+def test_selected_losses_matches_evaluate_and_skips_forces(tmp_path):
+    def change(groups, cfg):
+        groups[0].update(projection_label_available=True,
+                         displacement_template_60=[[1, 0, 0]],
+                         displacement_template_150=[[0, 1, 0]])
+        cfg["alpha_proj"] = 1
+    loss = setup_loss(tmp_path, change, forces=True)
+    expected = loss.evaluate("train")["losses"]
+    calls = []
+    original = loss._predict
+    def predict(refs, need_force, batch_size=None):
+        calls.append((list(refs), need_force, batch_size))
+        return original(refs, need_force, batch_size)
+    loss._predict = predict
+    result = loss.selected_losses("train", ["ang", "coop"])
+    assert result == pytest.approx({k: expected[k] for k in result})
+    assert calls and not any(force for _, force, _ in calls)
+    calls.clear()
+    result = loss.selected_losses("train", ["proj"])
+    assert result["proj"] == pytest.approx(expected["proj"])
+    assert calls and all(force for _, force, _ in calls)
+    assert all(size == 4 for _, _, size in calls)
+
+
+def test_selected_losses_missing_pool(tmp_path):
+    loss = setup_loss(tmp_path)
+    assert loss.selected_losses("train", ["proj"]) == {"proj": None}
+
+
+def test_paired_ang_cancels_atomic_errors_and_weighted_loss(tmp_path):
+    pes = setup_loss(tmp_path, dtype=torch.float32)
+    group = pes.groups[0]
+    refs = pes._refs(group)
+    energies = {r: torch.tensor([0., 0.]) for r in refs}
+    energies[refs[0]] = torch.tensor([1., -1.], requires_grad=True)
+    value = pes.losses_from_predictions({"ang": [group]}, energies, {})["ang"]
+    scalar = {r: v.sum() for r, v in energies.items()}
+    expected = pes.losses_from_predictions({"ang": [group]}, scalar, {})["ang"]
+    assert value.ndim == 0
+    torch.testing.assert_close(value, expected)
+    torch.testing.assert_close(3.5 * value, 3.5 * expected)
+    torch.testing.assert_close(torch.autograd.grad(value, energies[refs[0]])[0],
+                               torch.autograd.grad(expected, energies[refs[0]])[0])

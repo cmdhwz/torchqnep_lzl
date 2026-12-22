@@ -186,6 +186,10 @@ def train_qnep_ddp(config_file: str = "nep.in",
 
     cfg = _broadcast_config(None, config_file, rank)
     cfg.update({k: v for k, v in overrides.items() if v is not None})
+    if cfg.get("accuracy_config") is not None:
+        raise ValueError("accuracy experiments require single-device training")
+    if cfg.get("descriptor_standardize", 0) or cfg.get("radial_orthogonal", 0):
+        raise ValueError("initialization options require single-device training")
     if time_budget is not None:
         cfg["time_budget"] = float(time_budget)
     if export_legacy is None:

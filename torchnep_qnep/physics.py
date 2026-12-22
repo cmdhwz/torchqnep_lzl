@@ -107,6 +107,8 @@ class Physics:
             padded_ids = torch.tensor(indices + [indices[-1]] * (padded_size - len(indices)),
                                       dtype=torch.int32).to(geometry.device, non_blocking=True)
             ids = padded_ids[:len(refs)]
+            paired = getattr(self.pes, "pairwise_energy", False) and self.pes.stores["train"].dtype == torch.float32
+            energy_key = "Ei" if paired else "Etot"
             params = tuple(p for p in self.pes.model.parameters() if p.requires_grad)
             if (not self.geometry_graph_attempted and params and ids.is_cuda
                     and all(p.is_cuda and p.device == ids.device and p.dtype == torch.float32 for p in params)):
@@ -116,7 +118,7 @@ class Physics:
                     def forward(graph_ids, *graph_params):
                         result = geometry.forward(graph_ids, virial=False,
                                                   parameters=dict(zip(params, graph_params)))
-                        return result["Etot"], result["forces"]
+                        return result[energy_key], result["forces"]
                     sample_params = tuple(p.detach().requires_grad_() for p in params)
                     with torch.cuda.device(ids.device):
                         # Keep warm-up AccumulateGrad nodes off the capture leaves.
@@ -131,12 +133,14 @@ class Physics:
             graph_cache = getattr(self, "geometry_graph", None)
             if graph_cache is not None and len(refs) <= graph_cache[0]:
                 energy, force = graph_cache[1](padded_ids, *params)
-                out = {"Etot": energy, "forces": force}
+                out = {energy_key: energy, "forces": force}
             else:
                 out = geometry.forward(ids, virial=False)
-            energies = dict(zip(refs, out["Etot"].unbind(0)))
-            positions = {ref: i for i, ref in enumerate(refs)}
             store = self.pes.stores["train"]
+            rows = out[energy_key].unbind(0)
+            energies = {ref: rows[i][:store.natoms[ref[1]]] if paired else rows[i]
+                        for i, ref in enumerate(refs)}
+            positions = {ref: i for i, ref in enumerate(refs)}
             force_rows = out["forces"].unbind(0)
             forces = {ref: force_rows[positions[ref]][:store.natoms[ref[1]]]
                       for ref in force_refs}

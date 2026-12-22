@@ -1,0 +1,4 @@
+{
+  "cosine_warmup": 0,
+  "residual_top_k": 20
+}

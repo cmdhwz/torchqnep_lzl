@@ -21,6 +21,26 @@ def _center_path(model):
     return model.num_lm <= 32 and model.n_max_angular < 8
 
 
+def _counts(index, size):
+    # bincount reads the largest index back to the CPU even with minlength.
+    bins = index.new_zeros(size, dtype=torch.int32)
+    return bins.scatter_add_(0, index.long(), bins.new_ones(index.shape))
+
+
+def _angular_tiles(sizes, capacity):
+    # Invert the per-type prefix sums on device, including empty type pairs.
+    blocks = (sizes.long() + 127) // 128
+    ends = blocks.cumsum(1)
+    slots = torch.arange(capacity, device=sizes.device).expand(len(sizes), -1).contiguous()
+    group = torch.searchsorted(ends, slots, right=True)
+    valid = group < sizes.size(1)
+    group.clamp_max_(sizes.size(1) - 1)
+    size = sizes.gather(1, group)
+    offset = (slots - (ends - blocks).gather(1, group)) * 128
+    start = (sizes.cumsum(1) - sizes).gather(1, group) + offset
+    return torch.stack((start * valid, (size - offset).clamp_max(128) * valid), -1).int()
+
+
 class _EdgeIndex:
     """Map each atom to both ends of all its incident directed pairs."""
 
@@ -40,7 +60,7 @@ class _EdgeIndex:
         local = torch.arange(hi - lo, device=key.device, dtype=torch.int32)
         local -= pairs.starts[frame + start] - lo
         self.index[2 * lo : 2 * hi] = torch.cat((local, ~local))[key.argsort(stable=True)]
-        counts = torch.bincount(key, minlength=(end - start) * atoms)
+        counts = _counts(key, (end - start) * atoms)
         self.rows[start:end, 1:] = counts.view(end - start, atoms).cumsum(1)
 
 
@@ -54,7 +74,7 @@ class _RadialGeometry:
         self.offset = np.r_[0, store._nrad.cumsum()]
         self.stride = int(self.offset[-1])
         dev = cache.device
-        self.starts = torch.as_tensor(self.offset, dtype=torch.int32, device=dev)
+        self.starts = torch.from_numpy(self.offset.astype(np.int32)).to(dev, non_blocking=True)
         self.pair = torch.empty(3, self.stride, device=dev, dtype=torch.int32)
         self.edges = _EdgeIndex(self, store.n, cache.atoms) if _center_path(cache.model) else None
         self.geo = torch.empty(self.kr + 3, self.stride, device=dev, dtype=torch.float32)
@@ -76,7 +96,7 @@ class _RadialGeometry:
         deriv = (batch["fkp_rad"] * batch["d12inv_rad"][:, None])[perm]
         self.deriv[rows] = deriv
         self.geo[:, rows] = torch.cat((batch["rij_rad"][perm], deriv), 1).T
-        size = torch.bincount(group, minlength=(end - start) * self.a * self.nt)
+        size = _counts(group, (end - start) * self.a * self.nt)
         self.rows[start:end, 1:] = size.view(end - start, -1).cumsum(1)
         self.basis[start:end].view(-1, self.kr).index_add_(0, group, batch["fk_rad"])
 
@@ -180,7 +200,7 @@ class _AngularGeometry:
         self.offset = np.r_[0, counts.cumsum()]
         self.stride = int(self.offset[-1])
         dev = store.device
-        self.starts = torch.as_tensor(self.offset, dtype=torch.int32, device=dev)
+        self.starts = torch.from_numpy(self.offset.astype(np.int32)).to(dev, non_blocking=True)
         self.harmonics = None
         self.rows = torch.zeros(store.n, cache.atoms + 1, device=dev, dtype=torch.int32)
         self.order = torch.empty(self.stride, dtype=torch.int32, device=dev)
@@ -208,22 +228,8 @@ class _AngularGeometry:
         types2 = self.num_types**2
         group = batch["struct_idx"][i] * types2 + t
         perm = group.argsort(stable=True)
-        sizes = torch.bincount(group, minlength=(end - start) * types2).view(end - start, -1)
-        blocks = (sizes + 127) // 128
-        frame, typ = torch.where(blocks)
-        reps = blocks[frame, typ]
-        first = (sizes.cumsum(1) - sizes)[frame, typ]
-        offset = torch.arange(reps.sum(), device=i.device) - torch.repeat_interleave(
-            reps.cumsum(0) - reps, reps
-        )
-        slot = torch.repeat_interleave((blocks.cumsum(1) - blocks)[frame, typ], reps) + offset
-        self.tiles[start + torch.repeat_interleave(frame, reps), slot] = torch.stack(
-            (
-                torch.repeat_interleave(first, reps) + 128 * offset,
-                (torch.repeat_interleave(sizes[frame, typ], reps) - 128 * offset).clamp_max(128),
-            ),
-            1,
-        ).int()
+        sizes = _counts(group, (end - start) * types2).view(end - start, -1)
+        self.tiles[start:end] = _angular_tiles(sizes, self.tiles.size(1))
         self.pair[:, rows] = torch.stack((i - base, j - base, t))[:, perm]
         if self.edges is not None:
             self.edges.fill(self, batch["struct_idx"][i][perm], start, end)
@@ -232,7 +238,7 @@ class _AngularGeometry:
         if self.lm > 32:
             cols.append(batch["blm"])
         slot = batch["struct_idx"][i] * self.atoms + i - base
-        count = torch.bincount(slot, minlength=(end - start) * self.atoms)
+        count = _counts(slot, (end - start) * self.atoms)
         self.rows[start:end, 1:] = count.view(end - start, -1).cumsum(1)
         # sum_ang walks neighbors in center order. Map each neighbor
         # back to the type-sorted pair table and cache both harmonic
@@ -663,7 +669,7 @@ class Geometry:
         result.targets = {"natoms": result.nat.float()}
         result.zbl = torch.zeros((n, a), dtype=torch.float32, device=self.device)
         result.zbl_force = result.zbl_virial = None
-        index = torch.as_tensor(indices, dtype=torch.long, device=self.device)
+        index = torch.as_tensor(indices, dtype=torch.long).to(self.device, non_blocking=True)
         result.locations = self.locations.index_select(0, index)
         result.rad.loc = result.locations
         for name in ("members", "offsets", "tiles"):
@@ -791,10 +797,15 @@ class Geometry:
             d = torch.zeros_like(qi)
             ee = torch.zeros_like(total_q)
         if energy_only:
-            ref = m.energy_reference[self.types.index_select(0, ids)]
+            ref = m.forward_reference
             zbl = self.zbl.index_select(0, ids)
-            return {"Etot": ((ei + zbl + ref) * valid).sum(1) + ee,
-                    "E_relative": ((relative_ei + zbl) * valid).sum(1) + ee}
+            absolute = ei + zbl
+            if ref is not None:
+                absolute = absolute + ref[self.types.index_select(0, ids)]
+            relative = (relative_ei + zbl) * valid
+            return {"Etot": (absolute * valid).sum(1) + ee,
+                    "Ei_relative": relative, "E_elec": ee,
+                    "E_relative": relative.sum(1) + ee}
         fp = _Response.apply(hidden, d, w0, heads, ids, self)
         rad, ang = fp.split((m.dim_radial, m.dim - m.dim_radial), 1)
         w = _Weights.apply(s, ang, self)
@@ -812,10 +823,14 @@ class Geometry:
                 vs = vs + self.zbl_virial.index_select(0, ids)
             if m.charge_mode:
                 vs = vs + ve.index_select(1, self.full)
-        ref = m.energy_reference[self.types.index_select(0, ids)]
-        et = ((ei + self.zbl.index_select(0, ids) + ref) * valid).sum(1) + ee
+        ref = m.forward_reference
+        absolute = ei + self.zbl.index_select(0, ids)
+        if ref is not None:
+            absolute = absolute + ref[self.types.index_select(0, ids)]
+        et = (absolute * valid).sum(1) + ee
         return dict(
             Etot=et,
+            Ei=absolute,
             E_elec=ee,
             forces=force,
             v_sys=vs,
@@ -1062,13 +1077,12 @@ class StepGraph:
         self.optimizer = None
         if (
             type(optim) is torch.optim.AdamW
-            and len(optim.param_groups) == 1
-            and optim.param_groups[0].get("fused")
+            and all(group.get("fused") for group in optim.param_groups)
             and getattr(optim, "_step_supports_amp_scaling", False)
         ):
             self.optimizer = optim
             self.bad = self.active.new_zeros(())
-            self.lr = self.active.new_tensor(optim.param_groups[0]["lr"])
+            self.lrs = [self.active.new_tensor(g["lr"]) for g in optim.param_groups]
         if ion is not None and self.optimizer is None:
             raise ValueError("ion loss requires fused AdamW")
         self.params = [p for p in cache.model.parameters() if p.requires_grad]
@@ -1107,7 +1121,7 @@ class StepGraph:
             if self.optimizer is not None:
                 # Allocate Adam state outside capture. A skipped step changes
                 # neither the weights nor the counters, including on restart.
-                for p in self.optimizer.param_groups[0]["params"]:
+                for p in (p for group in self.optimizer.param_groups for p in group["params"]):
                     if p.grad is None:
                         p.grad = torch.zeros_like(p)
                 self._adam(self.bad.new_ones(()))
@@ -1148,7 +1162,7 @@ class StepGraph:
         model = self.cache.model
         opt = self.optimizer
         group = opt.param_groups[0]
-        if model.num_types > 32 or group["amsgrad"] or group["maximize"]:
+        if len(opt.param_groups) != 1 or model.num_types > 32 or group["amsgrad"] or group["maximize"]:
             return None
         weights = sum(self.packed.weights, ()) + (model.c_param_2, model.c_param_3)
         if len(group["params"]) != len(weights) or set(group["params"]) != set(weights):
@@ -1157,25 +1171,26 @@ class StepGraph:
             opt.state[p][k] for k in ("exp_avg", "exp_avg_sq", "step") for p in weights
         )
         if any(
-            t.device != self.lr.device or t.dtype != torch.float32 or not t.is_contiguous()
+            t.device != self.lrs[0].device or t.dtype != torch.float32 or not t.is_contiguous()
             for t in state
         ):
             return None
-        return (state, self.lr, *map(float, (group["weight_decay"], *group["betas"], group["eps"])))
+        return (state, self.lrs[0], *map(float, (group["weight_decay"], *group["betas"], group["eps"])))
 
     def _adam(self, skip):
         # The fused optimizer supports a device learning rate and overflow
         # flag. Restore the host options for the scheduler and state_dict.
         opt = self.optimizer
-        group = opt.param_groups[0]
-        lr, capturable = group["lr"], group["capturable"]
-        group["lr"], group["capturable"] = self.lr, True
+        saved = [(g["lr"], g["capturable"]) for g in opt.param_groups]
+        for group, lr in zip(opt.param_groups, self.lrs):
+            group["lr"], group["capturable"] = lr, True
         opt.found_inf = skip
         try:
             opt.step()
         finally:
             del opt.found_inf
-            group["lr"], group["capturable"] = lr, capturable
+            for group, settings in zip(opt.param_groups, saved):
+                group["lr"], group["capturable"] = settings
 
     def _step(self):
         cache, ids, active = self.cache, self.ids, self.active
@@ -1207,7 +1222,8 @@ class StepGraph:
             if optim is not self.optimizer:
                 raise ValueError("the captured optimizer has changed")
             self.bad.zero_()
-            self.lr.fill_(optim.param_groups[0]["lr"])
+            for lr, group in zip(self.lrs, optim.param_groups):
+                lr.fill_(group["lr"])
         # Transfer the full permutation once. Unused rows of the final
         # batch duplicate a valid frame but have zero weight and count.
         size = len(self.ids)

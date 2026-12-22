@@ -32,7 +32,7 @@ from torchnep.data import parse_nep_in, read_zbl_in, validate_cutoffs
 
 # Extra keywords understood only by this trainer (torchnep rejects them).
 QNEP_ONLY_KEYWORDS = {
-    "model", "charge_mode", "lambda_q", "flip_charge", "type_weight",
+    "descriptor_standardize", "radial_orthogonal", "model", "charge_mode", "lambda_q", "flip_charge", "type_weight",
     "stage2_batch", "stage2_weight_decay", "generation", "output_interval",
     "charge_init", "energy_reference", "use_gpumd_qscaler", "valid_interval",
     "prediction", "output_descriptor", "fine_tune",
@@ -116,6 +116,10 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
                     if mode not in (0, 2, 3):
                         raise ValueError("use model nep, qnep2 or qnep3 (charge_mode 0, 2 or 3)")
                     extras["charge_mode"] = mode
+                elif key in ("descriptor_standardize", "radial_orthogonal"):
+                    if len(parts) != 2 or parts[1] not in ("0", "1"):
+                        raise ValueError(f"{key} requires 0 or 1")
+                    extras[key] = int(parts[1])
                 elif key == "lambda_q":
                     extras["lambda_q"] = float(parts[1])
                 elif key == "flip_charge":
@@ -167,6 +171,8 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
         os.unlink(tmp)
 
     config.update(extras)
+    if "charge_init" in extras:
+        config["_explicit"].add("charge_init")
     if len(config["l_max"]) == 2 and config["l_max"][1] in (0, 1, 2):
         config["l_max"] = [config["l_max"][0], 2 if config["l_max"][1] else 0, 0]
 
@@ -192,6 +198,8 @@ def parse_qnep_in(path: str) -> Dict[str, Any]:
     config.setdefault("output_interval", 1)
     config.setdefault("valid_interval", 1)
     config.setdefault("charge_init", 0.05)
+    if not math.isfinite(config["charge_init"]) or config["charge_init"] < 0:
+        raise ValueError("charge_init must be finite and nonnegative")
 
     if config.get("_ignored"):
         config["_ignored"] = sorted(set(config["_ignored"]))

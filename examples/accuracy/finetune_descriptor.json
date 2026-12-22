@@ -1,0 +1,7 @@
+{
+  "lr_multipliers": {
+    "radial": 0.8,
+    "angular": 0.8
+  },
+  "residual_top_k": 20
+}

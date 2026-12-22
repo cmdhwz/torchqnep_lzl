@@ -251,3 +251,35 @@ def test_prediction_plan_deduplication_force_priority_and_empty():
         calc.prediction_plan({'axial':dict(state=1)},[('train',0)])
     with pytest.raises(ValueError,match='training frames'):
         calc.prediction_plan({},[('valid',0)])
+
+
+def test_d3_float32_prediction_accepts_precise_float_reference():
+    e = {('train', 0): torch.tensor(0., requires_grad=True),
+         ('train', 1): torch.tensor(0., requires_grad=True)}
+    ref = {('train', 0): 60000., ('train', 1): 60000.0003}
+    loss = compute_d3_loss(dict(plus=1, minus=0, n=1), e, ref, S)
+    assert loss.item() == pytest.approx(1., rel=1e-5)
+    assert all(torch.isfinite(g) for g in torch.autograd.grad(loss, list(e.values())))
+
+
+def test_directed_initialization_preserves_reference_gap(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from torchnep_qnep.directed_loss import DirectedLoss
+
+    manifest = dict(frame_ids=dict(train=['a', 'b'], valid=[]),
+                    frames={'0': {'case_id': 'a'}, '1': {'case_id': 'b'}},
+                    groups={'d3': [dict(id='d', plus=1, minus=0, n=1)]})
+    (tmp_path / 'manifest.json').write_text(json.dumps(manifest))
+    lambdas = dict.fromkeys(DirectedLoss.terms, 0.)
+    lambdas['d3'] = 1.
+    (tmp_path / 'cal.json').write_text(json.dumps(dict(status='ready', lambdas=lambdas)))
+    cfg = dict(seed=1, scales=S, manifest='manifest.json', calibration='cal.json',
+               base_coefficients=dict(ang=1., coop=1., proj=1.))
+    (tmp_path / 'config.json').write_text(json.dumps(cfg))
+    store = SimpleNamespace(n=2, device=torch.device('cpu'), dtype=torch.float32,
+                            energy=[60000., 60000.0003], has_energy_flag=[True, True])
+    calc = DirectedLoss(tmp_path / 'config.json', SimpleNamespace(stores={'train': store}), 1)
+    pred = {('train', i): torch.tensor(0.) for i in range(2)}
+    value = compute_d3_loss(manifest['groups']['d3'][0], pred, calc.reference_e, S)
+    assert value.item() == pytest.approx(1., rel=1e-5)

@@ -23,7 +23,7 @@ import torch.nn as nn
 
 from torchnep.train import (compute_max_neighbors, compute_q_scaler,
                             iter_collated, _VIRIAL_6)
-from .data import (QNEPDataStore, compute_energy_reference, read_qnep_xyz,
+from .data import (QNEPDataStore, ValidationBatches, compute_energy_reference, read_qnep_xyz,
                    training_structures)
 from .model import QNEPModel
 from .parse import describe, parse_qnep_in
@@ -68,6 +68,45 @@ def _stage_overrides(config: dict) -> Tuple[dict, dict]:
     return s1, s2
 
 
+def _stage_plan(options, cfg, first, second, start2):
+    """Epoch offsets count completed epochs. Custom stages inherit unset settings."""
+    specs = options.get("stages")
+    if "stages" not in options:
+        if options.get("stage2_keep_moments") and not cfg.get("stage2"):
+            raise ValueError("stage2_keep_moments requires stage2")
+        if cfg.get("stage2"):
+            return [0, start2], [first, dict(second, keep_moments=options.get("stage2_keep_moments", False))]
+        return [0], [first]
+    if cfg.get("stage2") or "stage2_keep_moments" in options:
+        raise ValueError("stages cannot be combined with the stage2 block")
+    if not isinstance(specs, list) or not specs:
+        raise ValueError("stages requires a nonempty list of transitions")
+    starts, settings = [0], [first]
+    for spec in specs:
+        if not isinstance(spec, dict) or set(spec) - {
+                "after", "lr", "weight_decay", "lambda_e", "lambda_f", "lambda_v",
+                "lambda_q", "keep_moments"}:
+            raise ValueError("invalid stages configuration")
+        after = spec.get("after")
+        if type(after) is not int or after <= starts[-1] or "lr" not in spec:
+            raise ValueError("stages require increasing positive integer after and explicit lr")
+        if type(spec.get("keep_moments", False)) is not bool:
+            raise ValueError("keep_moments must be a boolean")
+        entry = dict(settings[-1], keep_moments=False)
+        for key, value in spec.items():
+            if key == "after":
+                continue
+            if key != "keep_moments" and (type(value) not in (int, float) or
+                    not math.isfinite(value) or value < 0 or (key == "lr" and not value)):
+                raise ValueError(f"invalid stages value for {key}")
+            entry[key] = value
+        if entry["lambda_q"] and not cfg["charge_mode"]:
+            raise ValueError("lambda_q requires qNEP")
+        starts.append(after)
+        settings.append(entry)
+    return starts, settings
+
+
 def _ion_options(path):
     if path is None:
         return None
@@ -89,7 +128,7 @@ def _schedule_lr(optim, cfg, stage, epoch, start2, bad, patience, factor, stop_l
     due = ((epoch + 1 - (start2 if stage == 2 else 0)) % patience == 0) if step and patience > 0 else bad >= patience
     if patience > 0 and due:
         for group in optim.param_groups:
-            group["lr"] = max(group["lr"] * factor, stop_lr)
+            group["lr"] = max(group["lr"] * factor, stop_lr * group.get("lr_scale", 1.0))
         return 0
     return bad
 
@@ -116,7 +155,7 @@ def _split_indices(n: int, valid_ratio: Optional[float], run_seed: int):
 @torch.no_grad()
 def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
               cfg: dict, lambdas: dict,
-              backend: str = "auto", outputs=None) -> Dict[str, float]:
+              backend: str = "auto", outputs=None, collate=None) -> Dict[str, float]:
     """Weighted loss + unweighted RMSEs on ``indices`` (no grad)."""
     if not indices:
         return {"loss": float("nan"), "rmse_e": float("nan"),
@@ -133,7 +172,7 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
     n_atoms = 0
     for start in range(0, len(indices), batch_size):
         idx = indices[start:start + batch_size]
-        batch = store.collate(idx)
+        batch = (collate or store.collate)(idx)
         out = model.compute_properties_qnep(
             batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
             batch["batch_koff"], need_forces=store.has_forces,
@@ -141,7 +180,7 @@ def _evaluate(model: QNEPModel, store, batch_size: int, indices: List[int],
         na = batch["natoms"].to(dtype)
         fw = batch["weight"]
 
-        de = out["Etot"] / na - batch["energy"] / na
+        de = (out["Etot"] - batch["energy"]) / na
         se_e += (fw * batch["energy_mask"].to(dtype) * de ** 2).sum()
         n_e += batch["energy_mask"].sum()
 
@@ -219,6 +258,7 @@ def train_qnep(config_file: str = "nep.in",
                accelerator: str = "auto",
                pes_config: Optional[str] = None,
                ion_config: Optional[str] = None,
+               accuracy_config: Optional[str] = None,
                **overrides) -> dict:
     """Train NEP4, qNEP2 or qNEP3 with TorchNEP.
 
@@ -253,10 +293,25 @@ def train_qnep(config_file: str = "nep.in",
     ``training_seconds`` includes validation and model writes inside the
     loop. ``wall_seconds`` also includes setup and the final predictions.
     """
+    from .accuracy import (load_config, check_selection, validation_metrics, weighted_score,
+                           balanced_score, prepare_groups, training_order, cosine_lr)
+    options = load_config(accuracy_config)
+    weights = options.get("score_weights", {})
+    balanced = options.get("balanced", {})
+    monitored = dict.fromkeys((*weights, *balanced.get("tolerances", {})))
+    warmup = options.get("cosine_warmup")
+    if monitored and (not valid_file or os.path.samefile(data_file, valid_file)):
+        raise ValueError("score_weights or balanced requires a separate validation file")
     from .physics import options as physics_options
     pes_options = physics_options(pes_config, dtype, accelerator, valid_ratio, valid_file)
     ion_options = _ion_options(ion_config)
     ion_validation_spec = ion_options.pop("validation_response", None) if ion_options is not None else None
+    iso_spec = ion_options.pop("validation_iso", None) if ion_options is not None else None
+    if iso_spec is not None:
+        if valid_file is None or os.path.samefile(data_file, valid_file):
+            raise ValueError("validation_iso requires a separate validation file")
+        if not isinstance(iso_spec, dict) or not isinstance(iso_spec.get("pairs"), list) or not iso_spec["pairs"]:
+            raise ValueError("validation_iso requires a nonempty pairs list")
     if ion_validation_spec is not None:
         if valid_file is None:
             raise ValueError("ion validation_response requires an explicit valid_file")
@@ -266,7 +321,7 @@ def train_qnep(config_file: str = "nep.in",
             raise ValueError("training and validation response files must be separate")
     if ion_options is not None:
         from .ion_loss import resolve_weights
-        if ion_validation_spec is not None and set(ion_options) == {"enabled"}:
+        if (ion_validation_spec is not None or iso_spec is not None) and set(ion_options) == {"enabled"}:
             ion_options = None
     if ion_options is not None:
         ion_weights = resolve_weights(ion_options)
@@ -280,6 +335,13 @@ def train_qnep(config_file: str = "nep.in",
     # ---- config ----------------------------------------------------------
     cfg = parse_qnep_in(config_file)
     cfg.update({k: v for k, v in overrides.items() if v is not None})
+    for flag in ("descriptor_standardize", "radial_orthogonal"):
+        if cfg.get(flag, 0) not in (0, 1) or not isinstance(cfg.get(flag, 0), (int, bool)):
+            raise ValueError(f"{flag} requires 0 or 1")
+    if overrides.get("charge_init") is not None:
+        cfg["_explicit"].add("charge_init")
+        if not np.isfinite(cfg["charge_init"]) or cfg["charge_init"] < 0:
+            raise ValueError("charge_init must be finite and nonnegative")
     if time_budget is not None:
         cfg["time_budget"] = float(time_budget)
 
@@ -333,13 +395,14 @@ def train_qnep(config_file: str = "nep.in",
     _log(f"device : {dev}  seed {run_seed}  precision {dtype}")
 
     # ---- data ------------------------------------------------------------
-    frames = read_qnep_xyz(data_file, energy_key=energy_key)
+    top_k = options.get("residual_top_k")
+    frames = read_qnep_xyz(data_file, energy_key=energy_key, residual_metadata=bool(top_k))
     n_frames, n_atoms = len(frames), sum(f["natoms"] for f in frames)
     _log(f"         {n_frames} frames, {n_atoms} atoms")
 
     if valid_file is not None:
         train_frames = frames
-        val_frames = read_qnep_xyz(valid_file, energy_key=energy_key)
+        val_frames = read_qnep_xyz(valid_file, energy_key=energy_key, residual_metadata=bool(top_k))
         _log(f"valid  : {len(val_frames)} frames from {valid_file}")
     else:
         keep, held = _split_indices(n_frames, valid_ratio, run_seed)
@@ -349,6 +412,7 @@ def train_qnep(config_file: str = "nep.in",
             _log(f"valid  : {len(val_frames)} held-out frames "
                  f"({len(val_frames) / n_frames:.0%} of the input)")
     n_train = len(train_frames)
+    bins = prepare_groups(n_train, options.get("groups"))
     del frames
 
     # ---- energy reference -------------------------------------------------
@@ -382,10 +446,32 @@ def train_qnep(config_file: str = "nep.in",
             "every energy.  Put 'energy_reference 0' in nep.in (or drop "
             "--export-legacy).")
 
+    # ---- model -----------------------------------------------------------
+    ckpt_path = os.path.join(output_dir, "checkpoint.pt")
+    resumed = ck is not None
+    if resumed and ((ck.get("pes_state") is None) != (pes_options is None)):
+        raise ValueError("cannot change PES enablement on restart")
+
+    signature = _restart_signature(n_frames, valid_ratio, len(val_frames) if valid_file is not None else None, cfg)
+    if resumed and "signature" in ck and ck["signature"] != signature:
+        raise ValueError("restart requires the same dataset, split, model and element order")
+
     t0 = time.time()
+    model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
     # Let the two splits share the preprocessing pool. Each structure is
     # wrapped and filtered individually, with no cross-frame statistics.
     structs = training_structures(train_frames + (val_frames or []), cfg, neighbor_mode)
+    offsets = None
+    if dt == torch.float32:
+        reference = model.energy_reference.detach().cpu().numpy().astype(np.float64)
+        if np.any(reference):
+            offsets = np.array([np.dot(np.bincount(s["atom_types"], minlength=len(reference)), reference)
+                                for s in structs])
+            for s, offset in zip(structs, offsets):
+                if s.get("energy") is not None:
+                    s["energy"] = s["energy"] - offset
+        # Keep energy_reference intact for checkpoints and export.
+        model._centered_reference = True
     structs_val = structs[n_train:] if val_frames else None
     if structs_val:
         del structs[n_train:]
@@ -405,20 +491,14 @@ def train_qnep(config_file: str = "nep.in",
     store = QNEPDataStore(structs, dev, dt, cfg, neighbor_mode=neighbor_mode)
     store_val = (QNEPDataStore(structs_val, dev, dt, cfg,
                                neighbor_mode=neighbor_mode) if structs_val else None)
+    if offsets is not None:
+        store.energy_offsets = offsets[:n_train]
+        if store_val is not None:
+            store_val.energy_offsets = offsets[n_train:]
     if cfg["charge_mode"]:
         _log(f"           {store.max_nk} k-vectors/cell, "
              f"{len(store.ktab_cache.tables)} distinct cells")
 
-    # ---- model -----------------------------------------------------------
-    ckpt_path = os.path.join(output_dir, "checkpoint.pt")
-    resumed = ck is not None
-    if resumed and ((ck.get("pes_state") is None) != (pes_options is None)):
-        raise ValueError("cannot change PES enablement on restart")
-
-    signature = _restart_signature(n_frames, valid_ratio, len(val_frames) if valid_file is not None else None, cfg)
-    if resumed and "signature" in ck and ck["signature"] != signature:
-        raise ValueError("restart requires the same dataset, split, model and element order")
-    model = _initial_model(cfg, dev, dt, ref, ck, finetune_from)
     model.physics_cached_derivatives = physics_cuda or (dev.type == "cuda" and dt == torch.float64)
     model.physics_fp32 = pes_options is not None and dt == torch.float32
     start_epoch = 0
@@ -438,18 +518,29 @@ def train_qnep(config_file: str = "nep.in",
     # Doing only one of the two leaves the descriptors and the scaler
     # inconsistent, which is what "the normalisation looks nothing like
     # GPUMD's" refers to.
-    # NOTE: the uniform re-init overrides ``charge_init``; with qNEP that is
-    # intentional here — GPUMD's own charge head also starts at O(1) and it
-    # breaks the q=0 symmetry by re-running with flip_charge instead.
     use_gpumd_q_scaler = bool(cfg.get("use_gpumd_qscaler", False))
+    init_enabled = cfg.get("descriptor_standardize", 0) or cfg.get("radial_orthogonal", 0) or "radial_metric_ridge" in options
+    if init_enabled and (resumed or finetune_from):
+        _log("initialization options skipped for restart/finetune")
+    elif init_enabled and use_gpumd_q_scaler:
+        raise ValueError("initialization options conflict with use_gpumd_qscaler")
+    elif cfg.get("radial_orthogonal", 0) or "radial_metric_ridge" in options:
+        from .initialization import orthogonalize_radial
+        orthogonalize_radial(model, store, options.get("radial_metric_ridge"))
+        _log(f"initialization: radial orthogonalization enabled, metric ridge={options.get('radial_metric_ridge')}")
     if use_gpumd_q_scaler and not (resumed or finetune_from):
         from torchnep.model import gpumd_init_parameters
+        charge_rows = ([net.w1[1].detach().clone() for net in model.fitting_nets]
+                       if cfg["charge_mode"] and "charge_init" in cfg["_explicit"] else None)
         gpumd_init_parameters(model)
-        # gpumd_init_parameters only knows NEPModel's (T,) w1; a qNEP net has
-        # a (2, T) output — energy in row 0, charge in row 1 — so it is
-        # re-drawn here to keep the qNEP layout consistent.
+        # Preserve the existing redraw sequence for reproducible initialization.
         for net in model.fitting_nets:
             nn.init.uniform_(net.w1, -1.0, 1.0)
+        if charge_rows is not None:
+            with torch.no_grad():
+                for net, row in zip(model.fitting_nets, charge_rows):
+                    net.w1[1].copy_(row)
+            _log(f"         explicit charge_init: {cfg['charge_init']}")
         _log("         use_gpumd_qscaler: weights re-init uniform(-1,1), "
              "q_scaler uses c=1")
     _log(f"         dim={model.dim}, "
@@ -480,9 +571,14 @@ def train_qnep(config_file: str = "nep.in",
     # per-structure sizes with ``int(tensor)``, which becomes a value guard.
     # See bench/RESULTS.md before re-attempting it.
     # ---- q_scaler (GPUMD's 1/(max-min) descriptor normalisation) ---------
-    if resumed and "q_scaler" in ck:
-        with torch.no_grad():
-            model.q_scaler.copy_(ck["q_scaler"].to(dev, dt))
+    if resumed:
+        if "q_scaler" in ck:
+            with torch.no_grad():
+                model.q_scaler.copy_(ck["q_scaler"].to(dev, dt))
+    elif not finetune_from and cfg.get("descriptor_standardize", 0):
+        from .initialization import standardize_descriptors
+        standardize_descriptors(model, store, batch_size=64, backend=backend)
+        _log("initialization: descriptor standardization enabled")
     elif not finetune_from:
         t0 = time.time()
         q_min, q_max = compute_q_scaler(model, store, batch_size=64,
@@ -498,8 +594,13 @@ def train_qnep(config_file: str = "nep.in",
     skip = ("b1", "sqrt_epsilon_inf")
     named = [(n, p) for n, p in model.named_parameters()
              if p.requires_grad and not n.endswith(skip)]
-    optim = _make_optimizer(named, s1["lr"], s1["weight_decay"])
-    if resumed and "optimizer" in ck:
+    scales = options.get("lr_multipliers")
+    optim = _make_optimizer(named, s1["lr"], s1["weight_decay"], scales)
+    if resumed and ck.get("optimizer") is not None:
+        def layout(groups):
+            return [(g.get("role"), g.get("lr_scale", 1.0)) for g in groups]
+        if layout(optim.param_groups) != layout(ck["optimizer"]["param_groups"]):
+            raise ValueError("lr_multipliers changed on restart; fine-tune to change groups")
         optim.load_state_dict(ck["optimizer"])
 
     epochs = int(cfg["num_epochs"])
@@ -522,6 +623,17 @@ def train_qnep(config_file: str = "nep.in",
     lambda_q = float(cfg.get("lambda_q", 0.1))
     interval = max(1, int(cfg.get("output_interval", 1)))
 
+    start2 = ck.get("start2", start2) if resumed else start2
+    starts, settings = _stage_plan(options, cfg, dict(s1, lambda_q=lambda_q),
+                                   dict(s2, lambda_q=lambda_q), start2)
+    if resumed and ck.get("stages") != options.get("stages"):
+        raise ValueError("stages changed on restart; fine-tune for a new schedule")
+    stage = ck.get("stage", 2 if stage2 and start_epoch > start2 else 1) if resumed else 1
+    if stage > len(settings):
+        raise ValueError("restart requires the original training stages")
+    lambdas = settings[stage - 1]
+    batch_size = min(lambdas["batch"], n_train)
+
     # ``loss.out`` uses the 6-column layout that plt_train.py labels
     # "torchnep":  epoch, loss, rmse_e, rmse_f, rmse_v[, rmse_q].
     # The full GPUMD 14-column table (with L1/L2 and the *_test block) goes to
@@ -539,11 +651,11 @@ def train_qnep(config_file: str = "nep.in",
                     "rmse_virial_test rmse_charge_test rmse_bec_test\n")
 
     best, best_epoch, bad = (ck.get("best", float("inf")), ck.get("best_epoch", -1), ck.get("bad", 0)) if resumed else (float("inf"), -1, 0)
-    start2 = ck.get("start2", start2) if resumed else start2
-    stage = ck.get("stage", 2 if stage2 and start_epoch > start2 else 1) if resumed else 1
-    batch_size = batch_s2 if stage == 2 else batch_s1
-    lambdas = dict(s2 if stage == 2 else s1, lambda_q=lambda_q)
     history: List[dict] = []
+    history_path = os.path.join(output_dir, "history.json")
+    if resumed and os.path.isfile(history_path):
+        with open(history_path, encoding="utf-8") as f:
+            history = [row for row in json.load(f) if row["epoch"] <= start_epoch]
     budget = cfg.get("time_budget")
 
     # Energy offset: solve b1 exactly on the training set before the first
@@ -567,15 +679,20 @@ def train_qnep(config_file: str = "nep.in",
         stage1_epochs = min(start2, epochs) if stage2 else epochs
         total_steps = stage1_epochs * math.ceil(n_train / batch_s1) + (epochs - stage1_epochs) * math.ceil(n_train / batch_s2)
         physics = Physics(pes_config, pes_options, model, store, store_val, backend,
-                          total_steps, stage,
+                          total_steps, min(stage, 2),
                           ck.get("pes_state") if resumed else None, native_l0, fused=physics_cuda)
         if auxiliary_structs is not None:
             physics.prepare_geometry(auxiliary_structs, cfg, _log)
     ion = None
-    ion_val = None
+    ion_val = iso_val = None
+    if iso_spec is not None:
+        from .iso_loss import IsoLoss
+        from .accuracy import iso_metrics
+        iso_val = IsoLoss(iso_spec, val_frames, store_val, model, backend)
     if ion_validation_spec is not None:
         from .ion_loss import validation_response
-        ion_val = validation_response(ion_config, ion_validation_spec, cfg, model, store_val, backend, neighbor_mode)
+        ion_val = validation_response(ion_config, ion_validation_spec, cfg, model, store_val, backend,
+                                      neighbor_mode, accelerator != "eager" and requested_backend == "auto")
     if ion_options is not None:
         from .ion_loss import IonLoss
         if model.model_name == "nep" and (ion_weights["lr"] or ion_weights["lr_ii"] or
@@ -588,12 +705,56 @@ def train_qnep(config_file: str = "nep.in",
         ion_structs = None
         if resumed and ck.get("ion_config") == ion_options and ck.get("ion_calibration") != ion.calibration:
             raise ValueError("ion response calibration changed on restart")
-        for number, stage_weights in ((1, s1), (2, s2)):
+        for number, stage_weights in enumerate(settings, 1):
             effective = {k: v * stage_weights["lambda_e" if k == "iso" else "lambda_f"]
                          for k, v in ion_weights.items()}
             _log(f"ion stage {number}: configured {ion_weights}; effective {effective}")
             if any(ion_weights[k] and not effective[k] for k in ion_weights):
                 _log(f"warning: ion stage {number} has zero base loss weight")
+
+    if warmup is not None:
+        for begin, end, spec in zip(starts, starts[1:] + [epochs], settings):
+            length = min(end, epochs) - begin
+            if length > 0:
+                cosine_lr(0, length, warmup, spec["lr"], stop_lr)
+    selection = {}
+    balance_state = {}
+    if monitored:
+        anchors = check_selection(monitored, store_val, model, physics.pes if physics else None, ion_val, iso_val)
+        if anchors:
+            _log(f"Conditional PES validation: {anchors} groups use training anchors")
+        # Diagnostic bins never enter either validation score.
+        scoring_response = None if ion_validation_spec is None else {
+            k: v for k, v in ion_validation_spec.items() if k != "detail_radii"}
+        definition = dict(valid=os.path.realpath(valid_file),
+                          response=scoring_response, pes=pes_options, type_weight=cfg.get("type_weight"))
+        if iso_spec is not None:
+            definition["iso"] = iso_spec
+        def selection_state(key, criteria):
+            spec = dict(definition, weights=criteria)
+            previous = ck.get(key, {}) if resumed else {}
+            if previous.get("definition") == spec:
+                return previous
+            return dict(definition=spec, best=float("inf"), epoch=None)
+
+        if weights:
+            selection = selection_state("selection", weights)
+        if balanced:
+            balance_state = selection_state("balanced", balanced)
+
+    ema_spec = options.get("ema")
+    ema = ck.get("ema") if resumed else None
+    if ema_spec:
+        ema_spec = {"start": 1, "interval": 1, **ema_spec}
+    if ema and {"start": 1, "interval": 1, **ema["spec"]} != ema_spec:
+        raise ValueError("ema configuration changed on restart; use fine-tuning")
+    if ema_spec:
+        params = dict(model.named_parameters())
+        if ema:
+            ema["params"] = {k: ema["params"][k].to(v) for k, v in params.items()} if ema["updates"] else {}
+        else:
+            ema = dict(spec=ema_spec, params={}, updates=0)
+
     def ion_checkpoint():
         if ion is not None:
             return {"ion_config": ion_options, "ion_step": ion.step, "ion_calibration": ion.calibration}
@@ -608,13 +769,10 @@ def train_qnep(config_file: str = "nep.in",
         return {"model": model.model_name, "epochs_run": start_epoch, "run_seed": run_seed}
 
     _log("-" * 78)
-    _log(f"stage 1: {start2} epochs | lr {s1['lr']:g} | batch {batch_s1} | "
-         f"lambda_e {s1['lambda_e']:g} lambda_f {s1['lambda_f']:g} "
-         f"lambda_v {s1['lambda_v']:g}")
-    if stage2:
-        _log(f"stage 2: epochs {start2}-{epochs} | lr {s2['lr']:g} | "
-             f"batch {batch_s2} | lambda_e {s2['lambda_e']:g} "
-             f"lambda_f {s2['lambda_f']:g} lambda_v {s2['lambda_v']:g}")
+    for i, (begin, spec) in enumerate(zip(starts, settings), 1):
+        _log(f"stage {i} after {begin} epochs | lr {spec['lr']:g} | batch {spec['batch']} | "
+             f"lambda_e {spec['lambda_e']:g} lambda_f {spec['lambda_f']:g} "
+             f"lambda_v {spec['lambda_v']:g} lambda_q {spec['lambda_q']:g}")
     if budget:
         _log(f"time budget: {budget / 60:.0f} min "
              f"(epoch count is clamped after the first epoch)")
@@ -674,6 +832,7 @@ def train_qnep(config_file: str = "nep.in",
             _log(f"streaming CUDA geometry unavailable ({exc})")
 
     validation_attempted = False
+    validation_batches = None
 
     # Serialize exports but overlap disk I/O with the next training step.
     # Bound the queue to one model per name (best and stage transition).
@@ -688,40 +847,75 @@ def train_qnep(config_file: str = "nep.in",
         # flat parameter tensor at each improvement.
         export_model = copy.deepcopy(model).cpu()
 
-    def write_snapshot(weights, args):
+    def write_snapshot(weights, names):
         torch.nn.utils.vector_to_parameters(weights, export_model.parameters())
-        _save_model(export_model, *args)
+        _save_model(export_model, output_dir, max_nn_r, max_nn_a, names, export_legacy)
 
     def flush_snapshots():
-        for name, (weights, args) in snapshots.items():
+        if not snapshots:
+            return
+        names = tuple(snapshots)
+        for name in names:
             if name in pending:
                 pending[name].result()
-            pending[name] = writer.submit(write_snapshot, weights, args)
+        job = writer.submit(write_snapshot, snapshots[names[0]], names)
+        pending.update(dict.fromkeys(names, job))
         snapshots.clear()
 
     @torch.no_grad()
     def save_snapshot(name):
-        args = (output_dir, max_nn_r, max_nn_a, name, export_legacy)
         if writer is None:
-            _save_model(model, *args)
+            _save_model(model, output_dir, max_nn_r, max_nn_a, name, export_legacy)
         else:
-            snapshots[name] = (torch.nn.utils.parameters_to_vector(model.parameters()).cpu(), args)
+            # Pending snapshots all refer to the same completed epoch.
+            snapshots[name] = (next(iter(snapshots.values())) if snapshots else
+                               torch.nn.utils.parameters_to_vector(model.parameters()).cpu())
 
+    def save_progress(completed):
+        _save_checkpoint(ckpt_path, model, optim, completed, run_seed, best=best,
+                         best_epoch=best_epoch, bad=bad, signature=signature,
+                         stage=stage, start2=start2, stages=options.get("stages"),
+                         **({"pes_state": physics.state_dict()} if physics else {}),
+                         **({"ema": ema} if ema else {}),
+                         **({"balanced": balance_state} if balance_state else {}),
+                         **({"selection": selection} if selection else {}), **ion_checkpoint())
+
+    checkpoint_every = max(1, checkpoint_interval)
+    probe_every = options.get("gradient_interval")
+    probe_budget = options.get("gradient_budget")
+    probe_count = 0
+    probe_cost = 0.0
+    # A new run or new limits may produce no eligible model. Keep prior
+    # exports separate so they cannot be mistaken for this run's result.
+    for stem, reset in (("nep_best_balanced", balance_state and balance_state["epoch"] is None),
+                        ("nep_ema", ema and not ema["updates"])):
+        if reset:
+            for suffix in (".txt", "_legacy.txt"):
+                path = os.path.join(output_dir, stem + suffix)
+                if os.path.isfile(path):
+                    previous_dir = tempfile.mkdtemp(prefix="previous-", dir=output_dir)
+                    os.replace(path, os.path.join(previous_dir, stem + suffix))
+                    _log(f"Previous {stem + suffix} preserved in {previous_dir}")
     training_start = time.perf_counter()
     for epoch in range(start_epoch, epochs):
-        if stage2 and epoch == start2 and stage == 1:
+        transition = stage < len(starts) and epoch == starts[stage]
+        if transition:
+            save_snapshot(f"nep_stage{stage}.txt")
             best, best_epoch, bad = float("inf"), -1, 0
-            stage, batch_size = 2, batch_s2
+            stage += 1
+            lambdas = settings[stage - 1]
+            batch_size = min(lambdas["batch"], n_train)
             if physics is not None:
-                physics.set_stage(stage)
-            lambdas = dict(s2, lambda_q=lambda_q)
-            optim = _make_optimizer(named, s2["lr"], s2["weight_decay"])
-            _log(f"[epoch {epoch}] >>> stage 2: lr {s2['lr']:g}, "
-                 f"batch {batch_s2}, lambda_e {s2['lambda_e']:g}, "
-                 f"lambda_f {s2['lambda_f']:g}")
-            save_snapshot("nep_stage1.txt")
+                physics.set_stage(min(stage, 2))
+            if lambdas["keep_moments"]:
+                for group in optim.param_groups:
+                    group["lr"] = lambdas["lr"] * group.get("lr_scale", 1.0)
+                    group["weight_decay"] = lambdas["weight_decay"]
+            else:
+                optim = _make_optimizer(named, lambdas["lr"], lambdas["weight_decay"], scales)
+            _log(f"[epoch {epoch}] >>> stage {stage}: lr {lambdas['lr']:g}, batch {batch_size}")
             if cache is not None:
-                # The second graph can require substantially more workspace.
+                # The next graph can require substantially more workspace.
                 # Release the previous graph before capturing the new shape.
                 graph = None
                 try:
@@ -730,13 +924,67 @@ def train_qnep(config_file: str = "nep.in",
                 except RuntimeError as exc:
                     if accelerator == "cuda":
                         raise
-                    _log(f"Using streaming training for stage 2 ({exc})")
+                    _log(f"Using streaming training for stage {stage} ({exc})")
                     model.zero_grad(set_to_none=True)
                     cache = val_cache = validate = None
 
         t_epoch = time.time()
         rng = np.random.default_rng(run_seed + epoch)
-        order = rng.permutation(n_train)
+        order = training_order(rng, n_train, bins)
+        if warmup is not None:
+            begin = starts[stage - 1]
+            end = min(starts[stage], epochs) if stage < len(starts) else epochs
+            lr = cosine_lr(epoch - begin, end - begin, warmup, lambdas["lr"], stop_lr)
+            for group in optim.param_groups:
+                group["lr"] = lr * group.get("lr_scale", 1.0)
+        diagnostic = None
+        if "gradient_batches" in options:
+            reason = None
+            if epoch == start_epoch:
+                if not resumed or options.get("gradient_on_restart", True):
+                    reason = "restart" if resumed else "start"
+                elif transition and options.get("gradient_on_transition"):
+                    reason = "transition"
+            elif transition and options.get("gradient_on_transition", bool(probe_every)):
+                reason = "transition"
+            elif probe_every and epoch % probe_every == 0:
+                reason = "interval"
+            if reason:
+                diagnostic = dict(reason=reason, mode=options.get("gradient_mode", "full"))
+                # One measurement establishes the cost. Budget later probes against
+                # elapsed non-probe time, never the number of optimizer steps.
+                if probe_budget and probe_count:
+                    available = probe_budget * (time.perf_counter() - training_start - probe_cost)
+                    if probe_cost + probe_cost / probe_count > available:
+                        diagnostic["skipped"] = "budget"
+        if diagnostic and "skipped" not in diagnostic:
+            from .gradient_probe import probe_gradients
+            probe_start = time.perf_counter()
+            report = probe_gradients(model, store, order, batch_size, backend, lambdas,
+                                     tw_t, physics, ion, options["gradient_batches"],
+                                     options.get("gradient_targets", {}),
+                                     mode=diagnostic["mode"], terms=options.get("gradient_terms"),
+                                     conflicts=options.get("gradient_conflicts", False))
+            if "gradient_bounds" in options:
+                lower, upper = options["gradient_bounds"]
+                for key, item in report["terms"].items():
+                    if item["multiplier"] is not None:
+                        value = max(lower, min(upper, item["multiplier"]))
+                        item["bounded_multiplier"] = value
+                        if key.startswith("force_"):
+                            item["bounded_type_weight_multiplier"] = math.sqrt(value)
+                        elif key in ("E", "F", "V", "Q"):
+                            item["suggested_weight"] = lambdas["lambda_" + key.lower()] * value
+            diagnostic["seconds"] = time.perf_counter() - probe_start
+            probe_count += 1
+            probe_cost += diagnostic["seconds"]
+            report.update(epoch=epoch+1, stage=stage, **diagnostic)
+            if probe_every or options.get("gradient_on_transition"):
+                with open(os.path.join(output_dir, f"gradient_probe_{epoch+1}.json"), "w") as f:
+                    json.dump(report, f, indent=2, allow_nan=False)
+            with open(os.path.join(output_dir, "gradient_probe.json"), "w") as f:
+                json.dump(report, f, indent=2, allow_nan=False)
+            _log(f"Gradient probe: {report['batches']} batches in {report['seconds']:.3f}s")
         n_steps = (n_train + batch_size - 1) // batch_size
         nat_batch = int(store._nat.sum())
         if graph is not None:
@@ -763,12 +1011,23 @@ def train_qnep(config_file: str = "nep.in",
             else:
                 model.b1.add_(_solve_b1(model, store, batch_size=max(batch_size, 16)))
 
+            # Average the completed epoch, including the fitted energy offset.
+            if ema:
+                since = epoch + 1 - ema_spec.get("start", 1)
+                if since >= 0 and since % ema_spec.get("interval", 1) == 0:
+                    if not ema["updates"]:
+                        ema["params"] = {k: v.detach().clone() for k, v in params.items()}
+                    else:
+                        torch._foreach_lerp_(list(ema["params"].values()), list(params.values()),
+                                             1.0 - ema_spec["decay"])
+                    ema["updates"] += 1
+
         rmse_e = math.sqrt(sums["E"] / max(sums["nE"], 1))
         rmse_f = math.sqrt(sums["F"] / max(sums["nF"], 1))
         rmse_v = math.sqrt(sums["V"] / max(sums["nV"], 1))
         rmse_q = math.sqrt(sums["Q"] / max(sums["nQ"], 1))
         train_loss = (lambdas["lambda_e"] * rmse_e**2 + lambdas["lambda_f"] * rmse_f**2
-                      + lambdas["lambda_v"] * rmse_v**2 + lambda_q * rmse_q**2)
+                      + lambdas["lambda_v"] * rmse_v**2 + lambdas["lambda_q"] * rmse_q**2)
         q_mag = sums["qmag"] / max(nat_batch, 1)
 
         do_val = (store_val is not None
@@ -800,9 +1059,11 @@ def train_qnep(config_file: str = "nep.in",
             elif val_cache is not None:
                 val = evaluate(val_cache, batch_size, lambdas, tw_t)
             else:
+                if validation_batches is None:
+                    validation_batches = ValidationBatches(store_val)
                 val = _evaluate(model, store_val, batch_size,
                                 list(range(len(store_val.natoms))), cfg, lambdas,
-                                backend=backend)
+                                backend=backend, collate=validation_batches)
             last_val = val
         # best-checkpoint monitor: validation loss when we validated, else the
         # previous validated value (on an unvalidated epoch there is nothing
@@ -849,22 +1110,47 @@ def train_qnep(config_file: str = "nep.in",
                             rmse_e=rmse_e, rmse_f=rmse_f, rmse_v=rmse_v,
                             rmse_q=rmse_q,
                             val_loss=(val["loss"] if val else None)))
+        if diagnostic:
+            history[-1]["gradient_diagnostic"] = diagnostic
         if physics is not None:
             history[-1]["physics"] = physics.epoch_metrics()
         if ion is not None:
             history[-1]["ion"] = ion.epoch_metrics()
         if do_val and ion_val is not None:
             history[-1]["ion_validation"] = ion_val.validation_metrics(batch_size)
+        if do_val and iso_val is not None:
+            history[-1]["iso_validation"] = iso_metrics(iso_val, val_cache)
 
+        if do_val and monitored:
+            row = history[-1]
+            if anchors:
+                row["known_train_anchor_groups"] = anchors
+            values = validation_metrics(monitored, val, row, physics.pes if physics else None)
+            row["selection_metrics"] = values
+            if weights:
+                score = weighted_score(weights, values)
+                row["physics_score"] = score
+                if score < selection["best"]:
+                    selection.update(best=score, epoch=epoch+1)
+                    save_snapshot("nep_best_physics.txt")
+            if balanced:
+                result = balanced_score(balanced, values)
+                row["balanced"] = result
+                if result["eligible"] and result["score"] < balance_state["best"]:
+                    balance_state.update(best=result["score"], epoch=epoch+1)
+                    save_snapshot("nep_best_balanced.txt")
+        if scales or "stages" in options or options.get("stage2_keep_moments"):
+            history[-1]["learning_rates"] = {g.get("role", "all"): g["lr"] for g in optim.param_groups}
+            history[-1]["loss_weights"] = {k: v for k, v in lambdas.items() if k.startswith("lambda_")}
+        if options:
+            history[-1]["epoch_seconds"] = time.time() - t_epoch
+        if warmup is None:
+            bad = _schedule_lr(optim, cfg, min(stage, 2), epoch, starts[stage - 1], bad, patience, factor, stop_lr)
+        else:
+            history[-1]["lr"] = lr
 
-        # ---- LR plateau schedule ----
-        bad = _schedule_lr(optim, cfg, stage, epoch, start2, bad, patience, factor, stop_lr)
-
-
-        if (epoch + 1) % max(1, checkpoint_interval) == 0:
-            _save_checkpoint(ckpt_path, model, optim, epoch + 1, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
-                             **({"pes_state": physics.state_dict()} if physics else {}),
-                             **ion_checkpoint())
+        if (epoch + 1) % checkpoint_every == 0:
+            save_progress(epoch + 1)
 
         if (val is not None or store_val is None) and cfg.get("early_stop") and epoch + 1 - best_epoch >= int(cfg["early_stop"]):
             _log(f"[epoch {epoch + 1}] early stop after "
@@ -897,10 +1183,8 @@ def train_qnep(config_file: str = "nep.in",
     # ---- finish ----------------------------------------------------------
     _save_model(model, output_dir, max_nn_r, max_nn_a, "nep_final.txt",
                 export_legacy)
-    if epochs > start_epoch:
-        _save_checkpoint(ckpt_path, model, optim, epochs, run_seed, best=best, best_epoch=best_epoch, bad=bad, signature=signature, stage=stage, start2=start2,
-                             **({"pes_state": physics.state_dict()} if physics else {}),
-                             **ion_checkpoint())
+    if epochs > start_epoch and epochs % checkpoint_every:
+        save_progress(epochs)
     from .predict import write_parity_files
 
     def finish(split, dataset, geometry):
@@ -911,7 +1195,8 @@ def train_qnep(config_file: str = "nep.in",
         else:
             result = evaluate(geometry, batch_size, lambdas, tw_t, outputs=outputs)
         write_parity_files(model, dataset, output_dir, split, lambdas,
-                           cached_outputs=outputs)
+                           cached_outputs=outputs, residual_top_k=top_k,
+                           residual_frames=train_frames if split == "train" else val_frames)
         return result
 
     final = finish("train", store, cache)
@@ -922,6 +1207,28 @@ def train_qnep(config_file: str = "nep.in",
                    epochs_run=epochs, stage2=stage2, n_frames=n_frames,
                    n_atoms=n_atoms, run_seed=run_seed,
                    wall_seconds=round(time.time() - t_start, 1))
+    if "gradient_batches" in options:
+        metrics.update(probe_count=probe_count, probe_seconds=probe_cost)
+    if balance_state:
+        metrics.update(best_balanced_epoch=balance_state["epoch"],
+                       best_balanced_score=balance_state["best"] if balance_state["epoch"] else None)
+    if ema:
+        metrics["ema_updates"] = ema["updates"]
+        if ema["updates"]:
+            averaged = copy.deepcopy(model)
+            averaged.load_state_dict({**model.state_dict(), **ema["params"]})
+            _save_model(averaged, output_dir, max_nn_r, max_nn_a, "nep_ema.txt", export_legacy)
+            if store_val is not None:
+                metrics["ema_validation"] = _evaluate(
+                    averaged, store_val, batch_size, list(range(store_val.n)), cfg, lambdas, backend)
+            metrics["wall_seconds"] = round(time.time() - t_start, 1)
+    for key, source in (("train", ion), ("valid", ion_val)):
+        if getattr(source, "direction_summary", None):
+            metrics.setdefault("response_directions", {})[key] = source.direction_summary
+    if selection:
+        metrics.update(best_physics_score=selection["best"], best_physics_epoch=selection["epoch"])
+    if options:
+        cfg["accuracy_options"] = options
     if final_val is not None:
         metrics.update({f"valid_{k}": v for k, v in final_val.items()})
     for name, obj in (("metrics.json", metrics), ("history.json", history),
@@ -942,7 +1249,7 @@ def train_qnep(config_file: str = "nep.in",
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
-@torch.no_grad()
+@torch.inference_mode()
 def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> float:
     """Weighted mean per-atom energy residual with the current weights.
 
@@ -962,7 +1269,7 @@ def _solve_b1(model, store, batch_size: int = 16, return_sums: bool = False) -> 
         na = batch["natoms"].to(store.dtype)
         emf = batch["energy_mask"].to(store.dtype)
         fw = batch["weight"]
-        de = (out["Etot"] / na - batch["energy"] / na) * emf
+        de = ((out["Etot"] - batch["energy"]) / na) * emf
         num += (fw * de).sum()
         den += (fw * emf).sum()
     num, den = torch.stack(tuple(torch.as_tensor(x, device=store.device, dtype=store.dtype) for x in (num, den))).tolist()
@@ -988,7 +1295,14 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
     # with the GPU compute of the previous batch.  Collating inline cost
     # ~30% of the step wall time.
     native_cache = getattr(ion, "native_geometry", None)
-    batches = ion.batches(chunks) if native_cache is not None else iter_collated(store, [ci.tolist() for ci in chunks])
+    source = store
+    if streaming_geometry is not None and model.num_lm <= 32:
+        # The CUDA kernels rebuild low-order harmonics in registers. Keep
+        # the full basis on the original store for b1, diagnostics and fallback.
+        source = copy.copy(store)
+        source._num_lm = 0
+        source._basis_fn = source._basis_impl
+    batches = ion.batches(chunks) if native_cache is not None else iter_collated(source, [ci.tolist() for ci in chunks])
     for ci, batch in zip(chunks, batches):
         t_step0 = time.time()
         before = dict(acc)
@@ -1004,6 +1318,8 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
             out["forces"] = out["forces"].reshape(-1, 3)
             out["q"] = out["q"].reshape(-1)
         else:
+            if source is not store:
+                batch = store.collate(ci.tolist())
             out = model.compute_properties_qnep(
                 batch, batch["ktab"], batch["ktab_off"], batch["batch_kidx"],
                 batch["batch_koff"], need_forces=store.has_forces,
@@ -1016,7 +1332,7 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
         # the pipeline and cost ~25 ms/step in total here).
         if batch["has_e"]:
             emf = batch["energy_mask"].to(dt)
-            de = (out["Etot"] / na - batch["energy"] / na) * emf
+            de = ((out["Etot"] - batch["energy"]) / na) * emf
             se = (fw * de ** 2).sum()
             ne = emf.sum()
             loss = loss + lambdas["lambda_e"] * (se / ne)
@@ -1091,10 +1407,10 @@ def _streaming_epoch(model, store, chunks, optim, backend, lambdas, tw_t, max_gn
         # (``report_error``: b1 += energy_shift).  Etot contains -b1, so
         # b1 must INCREASE when the prediction is too high; accumulated
         # here, applied once per epoch below.
-        if batch["has_e"]:
+        if physics is None and batch["has_e"]:
             with torch.no_grad():
                 emf_b = batch["energy_mask"].to(dt)
-                de0 = (out["Etot"] / na - batch["energy"] / na)
+                de0 = ((out["Etot"] - batch["energy"]) / na)
                 acc["b1_num"] = acc["b1_num"] + (fw * de0 * emf_b).sum().detach()
                 acc["b1_den"] = acc["b1_den"] + (fw * emf_b).sum().detach()
         acc["qmag"] = acc["qmag"] + out["q"].abs().sum().detach()
@@ -1130,10 +1446,20 @@ def named_params(model):
     return [p for p in model.parameters() if p.requires_grad]
 
 
-def _make_optimizer(named, lr, weight_decay):
+def _make_optimizer(named, lr, weight_decay, scales=None):
     params = [p for _, p in named]
+    cuda = params and params[0].is_cuda
+    if scales:
+        roles = {"c_param_2": "radial", "c_param_3": "angular",
+                 "w0": "hidden", "b0": "hidden", "w1": "output"}
+        groups = {}
+        for name, p in named:
+            role = roles[name.rsplit(".", 1)[-1]]
+            groups.setdefault(role, []).append(p)
+        params = [dict(params=ps, role=role, lr_scale=scales.get(role, 1.0),
+                       lr=lr * scales.get(role, 1.0)) for role, ps in groups.items()]
     kwargs = dict(lr=lr, weight_decay=weight_decay)
-    if params and params[0].device.type == "cuda":
+    if cuda:
         try:
             return torch.optim.AdamW(params, fused=True, **kwargs)
         except (RuntimeError, TypeError, ValueError):
@@ -1142,23 +1468,26 @@ def _make_optimizer(named, lr, weight_decay):
 
 
 def _save_model(model, out_dir, nn_r, nn_a, name, legacy=False):
-    def write(filename, save):
-        # Replace a completed file atomically. Truncating a previous best
-        # while it is still being flushed can stall the next training step.
-        path = os.path.join(out_dir, filename)
-        with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
-            temp_path = os.path.join(tmp, filename)
-            save(temp_path, nn_r, nn_a)
-            os.replace(temp_path, path)
+    names = (name,) if isinstance(name, str) else name
+    # Serialize identical winners once per format. Replace each file atomically
+    # with an independent copy so subsequent writes cannot alter its siblings.
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        def write(files, save):
+            first = os.path.join(tmp, files[0])
+            save(first, nn_r, nn_a)
+            if len(files) > 1:
+                with open(first, "rb") as f:
+                    data = f.read()
+                for filename in files[1:]:
+                    path = os.path.join(tmp, filename)
+                    with open(path, "wb") as f:
+                        f.write(data)
+                    os.replace(path, os.path.join(out_dir, filename))
+            os.replace(first, os.path.join(out_dir, files[0]))
 
-    write(name, model.save_qnep_txt)
-    if legacy:
-        # gpumd-wpe only reads the old ``nep4_charge2`` layout.  Both engines
-        # then agree to the last digit (verified on a 320-atom frame); the
-        # conversion is exact as long as energy_reference is zero, which the
-        # trainer forces whenever it is asked for a WPE-bound run.
-        stem = name[:-4] if name.endswith(".txt") else name
-        write(stem + "_legacy.txt", model.save_qnep_legacy)
+        write(names, model.save_qnep_txt)
+        if legacy:
+            write([n.removesuffix(".txt") + "_legacy.txt" for n in names], model.save_qnep_legacy)
 
 
 def _initial_model(cfg, dev, dt, ref, checkpoint, finetune_from):
@@ -1213,9 +1542,14 @@ def _initial_model(cfg, dev, dt, ref, checkpoint, finetune_from):
 
 
 def _save_checkpoint(path, model, optim, epoch, run_seed, **state):
-    torch.save({"model": model.state_dict(),
+    payload = {"model": model.state_dict(),
                 "zbl_settings": {"zbl": model.zbl,
                                  "typewise_cutoff_zbl_factor": getattr(model, "zbl_typewise_factor", None)},
                 "optimizer": optim.state_dict() if optim else None,
                 "epoch": epoch, "run_seed": run_seed,
-                "q_scaler": model.q_scaler.detach().cpu(), **state}, path)
+                "q_scaler": model.q_scaler.detach().cpu(), **state}
+    # Keep the last complete checkpoint if serialization fails or is interrupted.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as tmp:
+        staged = os.path.join(tmp, "checkpoint.pt")
+        torch.save(payload, staged)
+        os.replace(staged, path)

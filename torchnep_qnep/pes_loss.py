@@ -13,6 +13,16 @@ from pathlib import Path
 import torch
 
 
+def energy_difference(a, b):
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.ndim == b.ndim == 1 and a.shape == b.shape:
+        return (a - b).sum()
+    if isinstance(a, torch.Tensor) and a.ndim == 1:
+        a = a.sum()
+    if isinstance(b, torch.Tensor) and b.ndim == 1:
+        b = b.sum()
+    return a - b
+
+
 class PESLoss:
     def __init__(self, config_path, raw_model, train_store, valid_store, backend):
         path = Path(config_path).resolve()
@@ -35,15 +45,14 @@ class PESLoss:
             raise ValueError("Duplicate PES group_id")
         if int(self.config.get("cache_batches", 2)) < 1:
             raise ValueError("cache_batches must be positive")
+        self.pairwise_energy = self.config.get("pairwise_energy", False)
+        if not isinstance(self.pairwise_energy, bool):
+            raise ValueError("pairwise_energy must be boolean")
+        if self.pairwise_energy and getattr(raw_model, "forward_reference", None) is not None:
+            raise ValueError("pairwise_energy requires centered energy references")
         self.model, self.backend = raw_model, backend
         self.stores = {"train": train_store, "valid": valid_store}
-        self._energy_refs = {}
-        for split, store in self.stores.items():
-            if store is not None:
-                values = getattr(store, "_energy_t", None)
-                if values is None:
-                    values = [0.0 if v is None else v for v in store.energy]
-                self._energy_refs[split] = torch.as_tensor(values, dtype=train_store.dtype, device=train_store.device)
+        self._reference_energy_diffs = {}
         self.rng = random.Random(self.config.get("seed", 0))
         self.coefficients = None
         self._cache = OrderedDict()
@@ -98,8 +107,13 @@ class PESLoss:
         for term in ("ang", "coop", "proj"):
             if self.config["alpha_" + term] > 0 and not self.pools["train", term]:
                 raise ValueError(f"No valid training PES pairs for {term}")
+        energy_rows, energy_ids = [], []
         for g in self.groups:
             self._validate(g)
+            if g.get("energy_label_available"):
+                values = [float(self.stores[split].energy[idx]) for split, idx in self._refs(g)]
+                energy_ids.append(g["group_id"])
+                energy_rows.append(list(self._energy_diffs(values, 1000.0 / g["n_ti"]).values()))
             if g.get("projection_label_available"):
                 dev, dtype = self.stores[g["split"]].device, self.stores[g["split"]].dtype
                 templates, ref, species_templates, species_ref = [], [], [], []
@@ -124,6 +138,11 @@ class PESLoss:
                 if self.projection_mode == "species_mean":
                     self._species_templates[g["group_id"]] = species_templates
                     self._reference_species[g["group_id"]] = [a-b for a, b in zip(*species_ref)]
+        if energy_rows:
+            rows = torch.as_tensor(energy_rows, dtype=train_store.dtype, device=train_store.device)
+            names = ("uang", "g60", "g150", "coop", "rel")
+            self._reference_energy_diffs = {group_id: dict(zip(names, row.unbind()))
+                                            for group_id, row in zip(energy_ids, rows.unbind())}
         # Identical pressure/path sets make reuse of the cooperative draw unbiased.
         a, c = self.pools["train", "ang"], self.pools["train", "coop"]
         self._reuse_ang = set(a) == set(c) and all(set(a[p]) == set(c[p]) for p in a)
@@ -182,9 +201,8 @@ class PESLoss:
 
     def _predict(self, refs, need_force, batch_size=None):
         by_split = defaultdict(list)
-        for split, idx in refs:
-            if idx not in by_split[split]:
-                by_split[split].append(idx)
+        for split, idx in dict.fromkeys(refs):
+            by_split[split].append(idx)
         energies, forces = {}, {}
         for split, indices in by_split.items():
             size = batch_size or len(indices)
@@ -209,22 +227,29 @@ class PESLoss:
         energies, forces, offset = {}, {}, 0
         for j, idx in enumerate(indices):
             n = self.stores[split].natoms[idx]
-            energies[split, idx] = out["Etot"][j]
+            if getattr(self, "pairwise_energy", False) and store.dtype == torch.float32:
+                atoms = out["Ei"][offset:offset+n]
+                energies[split, idx] = torch.cat((atoms, out["E_elec"][j:j+1]))
+            else:
+                energies[split, idx] = out["Etot"][j]
             if need_force:
                 forces[split, idx] = out["forces"][offset:offset+n]
             offset += n
         return energies, forces
 
+    @staticmethod
+    def _energy_diffs(v, scale):
+        a, b, c, d = v
+        ab, ac, bd, cd = (energy_difference(x, y) for x, y in ((a, b), (a, c), (b, d), (c, d)))
+        return {"uang": ab*scale, "g60": ac*scale, "g150": bd*scale,
+                "coop": (ac-bd)*scale, "rel": cd*scale}
+
     def _from_predictions(self, g, energies, forces, need_force=False):
         refs = self._refs(g)
         scale = 1000.0 / g["n_ti"]
         ep = [energies[k] for k in refs]
-        et = [self._energy_refs[split][idx] for split, idx in refs]
-        def diffs(v):
-            a, b, c, d = v
-            return {"uang": (a-b)*scale, "g60": (a-c)*scale, "g150": (b-d)*scale,
-                    "coop": ((a-c)-(b-d))*scale, "rel": (c-d)*scale}
-        pred, ref = diffs(ep), diffs(et)
+        pred = self._energy_diffs(ep, scale)
+        ref = dict(self._reference_energy_diffs.get(g["group_id"], {}))
         if need_force:
             templates = self._templates[g["group_id"]]
             pred["proj"] = ((forces[refs[2]] * templates[0]).sum() -
@@ -328,34 +353,56 @@ class PESLoss:
         energies, forces = self._predict_needed(refs, force_refs)
         return self.losses_from_predictions(selected, energies, forces)
 
+    def _group_loss_from_predictions(self, g, term, energies, forces):
+        r = self._refs(g)
+        scale = 1000.0 / g["n_ti"]
+        if term == "proj":
+            if self.projection_mode == "species_mean":
+                names = ("proj_Ba", "proj_S")
+                pred = dict(zip(names, self._project_species(g, forces)))
+                ref = dict(zip(names, self._reference_species[g["group_id"]]))
+                return self._term_loss(g, term, pred, ref)
+            d0, d1 = self._templates[g["group_id"]]
+            val = ((forces[r[2]] * d0).sum() - (forces[r[3]] * d1).sum()) * scale
+            ref = self._reference_proj[g["group_id"]]
+        elif term == "ang":
+            val = energy_difference(energies[r[0]], energies[r[1]]) * scale
+            ref = self._reference_energy_diffs[g["group_id"]]["uang"]
+        else:
+            pred, truth = self._from_predictions(g, energies, forces)
+            return self._term_loss(g, term, pred, truth)
+        sigma = float(self.config["sigma_" + term]) * (float(self.config["low_pressure_sigma_multiplier"]) if float(g["pressure_GPa"]) in (0., 3.) else 1.)
+        return ((val - ref) / sigma).square()
+
     def losses_from_predictions(self, selected, energies, forces):
         result = {}
         for term, groups in selected.items():
-            vals = []
-            for g in groups:
-                r = self._refs(g)
-                scale = 1000.0 / g["n_ti"]
-                if term == "proj":
-                    if self.projection_mode == "species_mean":
-                        names = ("proj_Ba", "proj_S")
-                        pred = dict(zip(names, self._project_species(g, forces)))
-                        ref = dict(zip(names, self._reference_species[g["group_id"]]))
-                        vals.append(self._term_loss(g, term, pred, ref))
-                        continue
-                    d0, d1 = self._templates[g["group_id"]]
-                    val = ((forces[r[2]] * d0).sum() - (forces[r[3]] * d1).sum()) * scale
-                    ref = self._reference_proj[g["group_id"]]
-                elif term == "ang":
-                    val = (energies[r[0]] - energies[r[1]]) * scale
-                    ref = (self._energy_refs[r[0][0]][r[0][1]] - self._energy_refs[r[1][0]][r[1][1]]) * scale
-                else:
-                    pred, truth = self._from_predictions(g, energies, forces)
-                    vals.append(self._term_loss(g, term, pred, truth))
-                    continue
-                sigma = float(self.config["sigma_" + term]) * (float(self.config["low_pressure_sigma_multiplier"]) if float(g["pressure_GPa"]) in (0., 3.) else 1.)
-                vals.append(((val - ref) / sigma).square())
+            vals = [self._group_loss_from_predictions(g, term, energies, forces) for g in groups]
             result[term] = torch.stack(vals).mean() if vals else self.model.q_scaler.new_zeros(())
         return result
+
+    def selected_losses(self, split, terms):
+        if split not in self.stores or self.stores[split] is None:
+            raise ValueError(f"No {split} store")
+        terms = tuple(dict.fromkeys(terms))
+        if set(terms) - {"ang", "coop", "proj"}:
+            raise ValueError("Unknown PES term")
+        selected = {term: [g for groups in self.pools[split, term].values()
+                           for path in groups.values() for g in path] for term in terms}
+        refs = self.selection_refs(selected)
+        force_refs = [r for g in selected.get("proj", []) for r in self._refs(g)[2:]]
+        size = int(self.config.get("eval_batch_size", 16 if self.config.get("directed_config") else 4))
+        if size < 1:
+            raise ValueError("eval_batch_size must be positive")
+        with torch.no_grad():
+            energies, forces = self._predict_needed(refs, force_refs, size)
+            values = {term: self._weighted_mean(split, term, lambda g: self._group_loss_from_predictions(g, term, energies, forces))
+                      for term in terms}
+            present = [term for term in terms if values[term] is not None]
+            packed = torch.stack([values[term] for term in present]).cpu().tolist() if present else []
+            result = dict.fromkeys(terms)
+            result.update(zip(present, packed))
+            return result
 
     def _mean(self, split, term):
         return self._weighted_mean(split, term, lambda g: self._loss(g, term))
@@ -433,14 +480,9 @@ class PESLoss:
                 if not g.get("energy_label_available"):
                     pred, ref = values[g["group_id"]]
                     values[g["group_id"]] = ({k: v for k, v in pred.items() if k.startswith("proj")}, {k: v for k, v in ref.items() if k.startswith("proj")})
-            losses = {}
-            for term in ("ang", "coop", "proj"):
-                pool = self.pools[split, term]
-                weights, means = [], []
-                for p, paths in pool.items():
-                    means.append(torch.stack([torch.stack([self._term_loss(g, term, *values[g["group_id"]]) for g in gs]).mean() for gs in paths.values()]).mean())
-                    weights.append(self._pressure_weight(p))
-                losses[term] = sum(m*w for m, w in zip(means, weights)) / sum(weights) if weights else None
+            losses = {term: self._weighted_mean(split, term,
+                      lambda g: self._term_loss(g, term, *values[g["group_id"]]))
+                      for term in ("ang", "coop", "proj")}
             metrics, metric_values, errors = [], [], {"coop": [], "proj": []}
             if self.projection_mode == "species_mean":
                 errors.update({"proj_Ba": [], "proj_S": []})

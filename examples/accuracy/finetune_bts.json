@@ -1,0 +1,30 @@
+{
+  "residual_top_k": 20,
+  "gradient_mode": "selected",
+  "gradient_terms": [
+    "F",
+    "force_Ti",
+    "directed_angular"
+  ],
+  "gradient_batches": 1,
+  "gradient_interval": 50,
+  "gradient_budget": 0.01,
+  "gradient_on_restart": false,
+  "gradient_on_transition": false,
+  "ema": {
+    "decay": 0.6,
+    "start": 1,
+    "interval": 1
+  },
+  "balanced": {
+    "tolerances": {
+      "rmse_e": 0.0003,
+      "rmse_f": 0.025,
+      "pes_coop": 0.3,
+      "pes_proj": 0.15
+    },
+    "limits": {
+      "rmse_f": 0.03
+    }
+  }
+}

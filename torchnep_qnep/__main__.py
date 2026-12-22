@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "gpumd-wpe; on by default for qnep2 with energy_reference 0")
     p.add_argument("--no-export-legacy", dest="export_legacy",
                    action="store_false", help="do not write legacy copies")
+    p.add_argument("--accuracy-config", help="optional single-device training experiments JSON")
     p.add_argument("--ion-config", default=None, help="optional ion loss JSON")
     p.add_argument("--pes-config", default=None, help="optional physical loss JSON")
     p.add_argument("--predict", default=None, metavar="NEP_TXT",
@@ -72,6 +73,9 @@ def main(argv=None) -> int:
                             dtype=args.dtype, device=args.device)
         print(json.dumps(rmse, indent=2))
         return 0
+
+    if args.accuracy_config and ((args.device and "," in args.device) or "LOCAL_RANK" in os.environ or os.environ.get("WORLD_SIZE", "1") != "1"):
+        raise ValueError("accuracy experiments require a single process")
 
     if args.pes_config and ((args.device and "," in args.device) or "LOCAL_RANK" in os.environ or os.environ.get("WORLD_SIZE", "1") != "1"):
         raise ValueError("PES training requires a single process")
@@ -109,7 +113,8 @@ def main(argv=None) -> int:
         restart=args.restart, finetune_from=args.finetune_from,
         dtype=args.dtype, neighbor_mode=args.neighbor_mode,
         checkpoint_interval=args.checkpoint_interval,
-        time_budget=args.time_budget, export_legacy=args.export_legacy, pes_config=args.pes_config, ion_config=args.ion_config)
+        time_budget=args.time_budget, export_legacy=args.export_legacy, pes_config=args.pes_config, ion_config=args.ion_config,
+        accuracy_config=args.accuracy_config)
     return 0 if metrics else 1
 
 

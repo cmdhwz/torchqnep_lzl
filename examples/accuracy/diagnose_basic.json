@@ -1,0 +1,6 @@
+{
+  "gradient_mode": "basic",
+  "gradient_batches": 1,
+  "gradient_on_restart": false,
+  "residual_top_k": 20
+}

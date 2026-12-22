@@ -1,0 +1,12 @@
+{
+  "gradient_batches": 1,
+  "gradient_mode": "physics",
+  "gradient_conflicts": true,
+  "gradient_on_restart": false,
+  "balanced": {
+    "tolerances": {
+      "rmse_f": 0.2,
+      "sr_cl_h": 0.1
+    }
+  }
+}

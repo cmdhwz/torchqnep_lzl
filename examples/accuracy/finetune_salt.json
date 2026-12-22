@@ -1,0 +1,17 @@
+{
+  "residual_top_k": 20,
+  "gradient_mode": "physics",
+  "gradient_batches": 1,
+  "gradient_on_restart": false,
+  "ema": {
+    "decay": 0.6,
+    "start": 1,
+    "interval": 1
+  },
+  "balanced": {
+    "tolerances": {
+      "rmse_f": 0.2,
+      "sr": 1
+    }
+  }
+}

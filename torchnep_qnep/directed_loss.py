@@ -1,6 +1,8 @@
 """Differentiable directed physical losses; energies are total eV."""
 import torch
 
+from .pes_loss import energy_difference
+
 
 def _fc_layout(shells, device, dtype):
     atoms = [atom for shell in shells for atom in shell['atoms']]
@@ -126,7 +128,7 @@ class DirectedLoss:
                     if energy_needed:
                         if not store.has_energy_flag[i]:
                             raise ValueError('Missing directed energy label')
-                        self.reference_e['train',i] = torch.as_tensor(store.energy[i], dtype=dtype, device=device)
+                        self.reference_e['train',i] = float(store.energy[i])
                     if force_needed:
                         if not store.has_forces_flag[i]:
                             raise ValueError('Missing directed force label')
@@ -269,7 +271,7 @@ class DirectedLoss:
             return cached if cached is not None else torch.as_tensor(g[key], dtype=torch.long, device=device)
 
         def energy_error(i, j, n):
-            return (1000 * (_e(energies, i) - _e(energies, j)) / n -
+            return (1000 * (energy_difference(_e(energies, i), _e(energies, j))) / n -
                     1000 * (_e(ref_e, i) - _e(ref_e, j)) / n)
 
         def force_error(g, frame, atom_key, direction):

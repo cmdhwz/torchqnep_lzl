@@ -93,8 +93,8 @@ def test_ii_calibration_balances_pairs(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')
-@pytest.mark.parametrize("mode", [2, 3])
-def test_all_channels_graph_and_energy_only(tmp_path, mode):
+@pytest.mark.parametrize("mode,weighted", [(2, False), (3, False), (2, True), (3, True)])
+def test_all_channels_graph_and_energy_only(tmp_path, mode, weighted):
     atoms = [('Na', 0, 0, 0), ('Na', 2, 0, 0), ('Na', 9, 0, 0),
              ('Cl', 0, 2, 0), ('Cl', 0, 9, 0), ('O', 1, 0, 0), ('H', 10, 0, 0)]
     # Keep Na/Cl counts equal for the isocompositional energy pair.
@@ -124,6 +124,9 @@ def test_all_channels_graph_and_energy_only(tmp_path, mode):
                                 k_min={r: {g: .01 for g in groups} for r in ('sr', 'lr')},
                                 pairs=[dict(parent=0, plus=1, minus=2, ion=0, h=.02,
                                             direction=[1, 0, 0])]))
+    if weighted:
+        config.update(sr_group_weights={'Na-O': .7, 'Na-Na': .25, 'Na-Cl': 1.5},
+                      lr_group_weights={'Na-H': 2., 'Na-Na': 0., 'Na-Cl': .3})
     obj = IonLoss(tmp_path / 'ion.json', config, frames, cfg, model, store, 'auto', 'compact',
                   use_cuda=True, batch_size=2)
     assert obj.graph_ready

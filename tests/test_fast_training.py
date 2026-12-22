@@ -441,3 +441,30 @@ def test_zbl_pair_tables(channels, neurons, mode):
     weights = dict(lambda_e=1.0, lambda_f=0.4, lambda_v=0.8, lambda_q=0.1)
     params = [p for p in model.parameters() if p.requires_grad]
     _check_gradients(model, store, cache, [2, 1, 4], dev, params, tw, weights)
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_energy_residual_subtracts_before_normalizing():
+    from torchnep_qnep.pipeline import PackedStep
+
+    pytest.importorskip("cuda.bindings.nvrtc")
+    torch.manual_seed(7)
+    cfg = config(0)
+    structs = training_structures(frames(virial=False)[:1], cfg, "compact")
+    store = QNEPDataStore(structs, torch.device("cuda"), torch.float32, cfg)
+    model = QNEPModel(cfg).cuda()
+    cache, _ = prepare(model, store, None, 1)
+    ids = torch.tensor([0], device="cuda", dtype=torch.int32)
+    active = torch.ones(1, device="cuda")
+    weights = dict(lambda_e=1.0, lambda_f=0.0, lambda_v=0.0, lambda_q=0.0)
+    with torch.no_grad():
+        pred = cache.forward(ids, virial=False)["Etot"].clone()
+        cache.targets["energy"][0] = torch.nextafter(pred[0], torch.full_like(pred[0], float("inf")))
+    expected = cache.targets["weight"][0] * ((pred - cache.targets["energy"][0]) / cache.nat[0]).square().squeeze()
+    outputs = []
+    loss, stats = objective(cache, ids, active, weights, None, outputs=outputs)
+    torch.testing.assert_close(stats[0], expected, rtol=1e-5, atol=0)
+    grad = torch.autograd.grad(loss, outputs[0][0])[0]
+    expected_grad = 2 * cache.targets["weight"][0] * (pred - cache.targets["energy"][0]) / cache.nat[0] / cache.nat[0]
+    torch.testing.assert_close(grad, expected_grad, rtol=1e-5, atol=0)
+    packed = PackedStep(cache, weights, None)
+    torch.testing.assert_close(packed(ids, active)[0], expected, rtol=1e-5, atol=0)

@@ -86,6 +86,17 @@ def test_joint_physics_training_and_blocked_calibration(tmp_path):
     checkpoint = torch.load(output / "checkpoint.pt", map_location="cpu", weights_only=False)
     assert checkpoint["pes_state"]["step"] == 1
 
+    # A diagnostic draw must not advance the actual nine-term training schedule.
+    options = write("probe.json", {"gradient_batches": 1})
+    probed = tmp_path / "probed"
+    train_qnep(output_dir=str(probed), accuracy_config=options, **kwargs)
+    after = torch.load(probed / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert after["pes_state"] == checkpoint["pes_state"]
+    for k, v in checkpoint["model"].items():
+        torch.testing.assert_close(after["model"][k], v, rtol=0, atol=0)
+    report = json.loads((probed / "gradient_probe.json").read_text())
+    assert all("directed_" + term in report["terms"] for term in terms)
+
     calibration["status"] = "blocked_missing_gz"
     cal_path.write_text(json.dumps(calibration))
     with pytest.raises(ValueError, match="calibration is not ready"):

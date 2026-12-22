@@ -165,7 +165,7 @@ CUDA 上 `--accelerator cuda` 或 `auto` 合并 PES 与 directed 的重叠结构
 
 ### 离子专项损失
 
-需要独立响应验证时，指定 `--valid` 和单独的验证响应文件，并在已启用的 JSON 中添加 `"validation_response": {"file": "valid_pairs.xyz", "channels": ["lr_ii"], "pairs": [{"parent": 0, "plus": 1, "minus": 2, "ion": 0, "h": 0.02, "direction": [1, 0, 0]}]}`。每次常规验证时遍历验证对，记录到 `history.json` 的 `ion_validation`，不参与标定、优化或最佳模型选择。响应统计顺序为 SR-OH、LR-OH、SR-II、LR-II，各有四个方向组。OH 按目标原子统计，II 先在对内平均，再按微扰对等权。未请求 II 时仅保留前八列。
+需要独立响应验证时，指定 `--valid` 和单独的验证响应文件，并在已启用的 JSON 中添加 `"validation_response": {"file": "valid_pairs.xyz", "channels": ["lr_ii"], "pairs": [{"parent": 0, "plus": 1, "minus": 2, "ion": 0, "h": 0.02, "direction": [1, 0, 0]}]}`。每次常规验证时遍历验证对，记录到 `history.json` 的 `ion_validation`，不参与标定或优化；若在 accuracy 配置的 `score_weights` 中指定对应响应项，也可用于额外的物理选模。响应统计顺序为 SR-OH、LR-OH、SR-II、LR-II，各有四个方向组。OH 按目标原子统计，II 先在对内平均，再按微扰对等权。未请求 II 时仅保留前八列。
 
 通过 `--ion-config ion.json` 或 `train_qnep(ion_config="ion.json")` 指定配置，只有 `enabled: true` 才启用。以下数值仅说明格式，实际训练须重新确定壳半径、配对和校准值。
 
@@ -201,3 +201,99 @@ CUDA 上 `--accelerator cuda` 或 `auto` 合并 PES 与 directed 的重叠结构
 启用 Iso 时设置正的 `alpha_iso` 和例如 `"iso": {"e0": 0.1, "d0": 0.01, "delta_e_min": 0.0, "pairs": [{"a": 0, "b": 1, "weight": 1.0}]}`。`a`、`b` 是静态训练帧的零起始索引，须不同且同组成、同晶胞和电荷，Na 和 Cl 数相等且非零，并有能量标签。配对前需核实 DFT 设置和弛豫协议一致。每步计算所有配置对，重复端点只预测一次。`e0`（eV/atom）、`d0`（eV/NaCl）为正的固定校准尺度，`weight` 默认为 1，`delta_e_min` 默认为 0，用于符号准确率筛选。
 
 专项力和响应项乘当前阶段 `lambda_f`，Iso 乘当前阶段 `lambda_e`。静态项复用训练帧的力，不再乘帧权或元素权。响应校准在初始化时根据完整合格配对计算，训练中固定使用。续训允许修改权重等配置，配置完全相同时会检查响应标定是否改变。修改配置后应自行确认数据和标定一致，避免将不同目标的训练结果直接比较。使用独立验证集或不划分验证集，按母构型和来源轨迹在外部划分，启用时不支持随机划分和 DDP。训练项记录于 `history.json` 的 `ion`，最佳模型仍按原始验证目标选择。
+
+## FP32 训练与初始化
+
+单精度训练时，非零 `energy_reference` 按各帧组成从能量标签中扣除，输出的能量对照文件恢复绝对参考。模型导出仍保留原参考值。`type_weight` 对力残差先乘元素权重再平方，因此平方误差中的实际系数为该权重的平方。BTS 的 PES 和定向能差标签在转换为 FP32 前先做差。盐冰 Iso 对同组成结构直接使用去掉公共偏置和元素参考能的预测，保留 ZBL 和静电贡献。
+
+qNEP 新训练中，显式设置 `charge_init` 可控制电荷头初始尺度，即使启用 `use_gpumd_qscaler` 也会保留。省略该参数时，启用 GPUMD 初始化会使用均匀分布，常规初始化沿用默认的高斯分布。尺度必须有限且非负。设置为零可能使电荷停留在对称零点。重启和微调保留已有参数。
+
+
+### 可选初始化
+
+新训练可选初始化，默认均为 0，仅支持单设备：
+
+```text
+radial_orthogonal 1
+descriptor_standardize 1
+```
+
+径向系数对每个有序元素对的系数行做 QR，要求 `n_max_radial <= basis_size_radial`。描述符按中心元素计算均值，标准差下限为全局范围的 1/6；平移和缩放折入第一层，并保持各元素第一层原有的 Frobenius 范数。两者可组合，先正交化再标准化。不可与 `use_gpumd_qscaler 1` 同用；重启和微调跳过初始化，DDP 不支持。
+
+
+### 可选训练实验
+
+单卡运行时在原命令后加 `--accuracy-config accuracy.json`，Python 接口传入 `accuracy_config="accuracy.json"`。各项可独立省略。未指定时沿用原训练流程。下面是示例值，需按体系和单位调整。
+
+```json
+{
+  "gradient_batches": 2,
+  "gradient_targets": {"force_Na": 0.1, "ion": 0.05},
+  "score_weights": {"rmse_e": 100, "rmse_f": 1, "sr": 0.1}
+}
+```
+
+上例用于已配置 Ion 和独立 `validation_response` 的盐冰训练，选模还需提供 `--valid`。普通模型可只写 `{"gradient_batches": 2}`。
+
+- `gradient_batches` 在本次训练或续训第一次更新前，用当前参数在首轮前若干个训练批次做额外的 PyTorch 反向计算，最多取一轮。专项采样使用独立状态。输出 `gradient_probe.json`，不应用权重、不写优化器梯度。各项 `norm` 为带权梯度二范数的均方根，`ratio` 相对于基础 E/F/V/Q 合计梯度。使用实际阶段权重，专项按预热完成后的强度计算，不含梯度裁剪。各分量可能抵消，比值不可直接相加。
+- `gradient_targets` 设目标比值。报告中的 `multiplier` 是目标比值除以实测比值的局部估算，分母为零时给出 null。元素力项另给出 `type_weight_multiplier`，等于前者的平方根。基础权重改变后分母也会改变。不要根据单批次结果直接放大弱梯度或被物理截断的通道。名称包括 `E/F/V/Q`、`force_元素名`、`ion/shell/sr/lr/sr_ii/lr_ii/iso`、`pes_ang/pes_coop/pes_proj` 和 `directed_d3/axial/collective/fc/angular/thermal`（定向项均带 directed_ 前缀）。Gz 计入 directed_angular。
+- `score_weights` 仅在原验证轮次额外选出 `nep_best_physics.txt`，不改变 `nep_best.txt`、早停和学习率监控。按正权重求和，值越小越好。`rmse_e/rmse_f/rmse_v/rmse_q` 取验证 RMSE 的平方。`sr/lr/sr_ii/lr_ii` 复用独立响应验证中各非空分组 RMSE 的平方均值。`pes_ang/pes_coop/pes_proj` 使用额外一次验证 PES 计算得到的归一化损失，不再平方。仅选择能量项时跳过力计算。各项单位不同，建议用目标容差平方的倒数设置 RMSE 权重。history.json 记录分项和分数。续训时请保持验证文件、标签和划分一致，并保留最佳模型文件。
+- BTS 示例 `{"score_weights":{"rmse_f":1,"pes_coop":1,"pes_proj":1}}`。要求验证状态未参与训练。若协同能使用已知训练参考结构，则属于条件验证，历史中记录 `known_train_anchor_groups`。仅使用固定参考结构的 pes_ang 必须有独立验证参考。
+- `groups` 可传长度等于训练帧数的整数或字符串数组，如四帧的 `[0,0,1,1]`。顺序对应切分后的训练帧，推荐显式指定验证文件。组内打乱，按组内相对位置交错混排，每帧每轮一次，不保证每批都有稀有组。不会改变专项抽样计划。
+- `cosine_warmup` 是各阶段预热轮数。省略沿用原调度，0 表示无预热的余弦衰减。正整数必须小于各阶段长度，学习率升至该阶段初始 lr 后降到 stop_lr。续训按当前总轮数和绝对 epoch 计算，调整总轮数会改变轨迹。与分层混排一样，建议先独立对照。
+
+训练集度量径向初始化可在 accuracy JSON 中单独启用：`{"radial_metric_ridge": 0.01}`。它按中心原子和有序元素对先求径向基之和，再构造经验 Gram 矩阵并加对角正则项，需要额外扫描一次训练集；缺失或退化的元素对回退原初始化。默认关闭；可与 `radial_orthogonal 1` 同时使用，新训练时执行，续训和微调时跳过，与 `use_gpumd_qscaler` 冲突。
+
+`gradient_batches` 的 cosine 字段由跨批次内积之和及平方范数之和计算，表示各批次中各项梯度与 native 梯度的整体方向一致性；零范数时为 `null`，这些诊断不会自动应用权重。
+
+
+### 分阶段、诊断和相对能量的附加选项
+
+单卡 FP32 的日常训练、微调、分级梯度诊断、EMA 与平衡选模请看[配置说明及示例](examples/accuracy/README.md)。
+
+下面的 `accuracy.json` 可用于已有 `nep.in`、`train.xyz` 和独立 `valid.xyz` 的单卡训练；数值仅为示例。若使用该 `stages`，请在 `nep.in` 中设置 `stage2 0`，并保证总 epoch 大于 200。按实际数据修改梯度目标、权重和切换轮数。
+
+```json
+{
+  "lr_multipliers": {"radial": 0.8, "angular": 0.8, "hidden": 1.0, "output": 0.5},
+  "stages": [
+    {"after": 100, "lr": 0.0005, "keep_moments": true},
+    {"after": 200, "lr": 0.0001, "lambda_e": 0.1, "keep_moments": false}
+  ],
+  "gradient_batches": 2,
+  "gradient_interval": 50,
+  "gradient_targets": {"F": 1.0},
+  "gradient_bounds": [0.5, 2.0],
+  "residual_top_k": 10,
+  "score_weights": {"rmse_e": 100, "rmse_f": 1}
+}
+```
+
+```bash
+qnep-train --config nep.in --data train.xyz --valid valid.xyz --output output \
+  --device cuda:0 --accelerator auto --accuracy-config accuracy.json
+```
+
+- `lr_multipliers` 为 AdamW 参数组的学习率正倍数，未列出的组为 1；`radial`、`angular` 对应描述符系数，`hidden` 对应隐藏层，`output` 对应输出层。qNEP 的两个 `w1` 输出均属于 `output`。这改变优化轨迹，需与基准训练比较。
+- `stages` 的每一项描述一次切换：`after` 是已完成的轮数，必须严格递增；`lr` 必须明确指定且为正。可指定 `weight_decay`、`lambda_e/f/v/q`；未指定的值继承上一阶段。`keep_moments` 是布尔值，默认 false，每次切换独立设置，不继承；true 保留 AdamW 状态。批大小在所有阶段固定。`stages` 不可与 `stage2 1` 或 `stage2_keep_moments` 同用。沿用旧的 `stage2 1` 时，可单独在 accuracy JSON 写 `"stage2_keep_moments": true` 来保留切换时的优化器状态。定向 BTS 的第二阶段配置用于所有第 2 阶段及之后的阶段。续训请保持原训练选项及阶段计划，尤其 `lr_multipliers` 和 `stages`；改变计划应另开微调。
+- `gradient_interval` 为正整数，需同时设置 `gradient_batches`；除本次运行首轮外，还在指定间隔和阶段切换时生成额外诊断，带轮次的文件为 `gradient_probe_<epoch>.json`，最新结果也写入 `gradient_probe.json`。`gradient_bounds` 需配合 `gradient_targets`，格式为 `[下限, 上限]`，满足 `0 < 下限 <= 1 <= 上限`；它对建议倍数做截断，报告基础项的建议权重及元素力项的类型权重倍数。所有建议均不会自动应用。
+- `residual_top_k` 为正整数，启用最终 `residual_train.json` 和有验证集时的 `residual_test.json`。报告使用已有最终预测，按元素统计力分量 RMSE，按 extxyz 注释中的 `pressure_nominal_GPa`、`config_type` 分组统计每原子能量和力分量 RMSE，并列出力分量 RMSE 与每原子能量绝对误差最大的帧。索引从各自数据集的 0 开始；有 `case_id` 时一并记录。缺失标签不计入相应统计，缺失分组字段不归组。
+
+对于 FP32 下相近的大总能量相减，PES 配置可在现有 `pes_loss.json` 顶层加 `"pairwise_energy": true`，以逐原子能量差计算相对能量；它要求适用的中心化能量参考，不能与不兼容的参考前向模型同用。Ion 配置中的训练 `iso` 也可加 `"pairwise_energy": true`；这只改变相对能量差的求法，不改变训练目标或标签。两者均需用实际体系对照精度和开销，不能保证消除所有 FP32 舍入误差。
+
+独立的盐冰 Iso 验证可不启用训练 Ion 损失。下面是完整的 `ion-validation.json`；`a`、`b` 是 **valid.xyz** 内从 0 开始的帧索引，必须指向两个不同、同组成同晶胞同电荷的有能量标签结构，且 Na、Cl 数量相等且非零。训练 `iso` 中的索引则指向训练集。应另行确认计算设置和弛豫协议一致，验证结构也应与训练结构独立。
+
+```json
+{
+  "enabled": true,
+  "validation_iso": {
+    "e0": 0.1,
+    "d0": 0.01,
+    "delta_e_min": 0.0,
+    "pairwise_energy": true,
+    "pairs": [{"a": 0, "b": 1, "weight": 1.0}]
+  }
+}
+```
+
+使用时增加 `--ion-config ion-validation.json` 和 `--valid valid.xyz`。常规验证轮次在 `history.json` 的 `iso_validation` 中记录按配对权重计算的每 NaCl 相对能量 RMSE、偏差、符号准确率及计数；没有符合阈值的符号对时准确率为 null。若还要用它选模，在 accuracy JSON 的 `score_weights` 中增加正权重，例如 `"iso": 1.0`；分数使用该 RMSE 的平方。该验证不参与训练损失或标定，`nep_best_physics.txt` 与普通最佳模型分别保存。

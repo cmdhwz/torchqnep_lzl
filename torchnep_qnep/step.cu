@@ -16,7 +16,7 @@ KERNEL charge_shift(I ids, I nat, I types, F e, F raw, F ref, F zbl, F bias, F t
         float v = raw[a];
         sum += v;
         mag += fabsf(v);
-        local += (e[a] - *bias) + zbl[j] + ref[types[j]];
+        local += (e[a] - *bias) + zbl[j] + (ref ? ref[types[j]] : 0.f);
     }
     __shared__ float panel[12];
     sum = total(sum, panel);
@@ -75,7 +75,7 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
         int r = b * A + i;
         if (NHEADS == 1) {
             int j = f * A + i;
-            local += (e[r] - *bias) + zbl[j] + ref[types[j]];
+            local += (e[r] - *bias) + zbl[j] + (ref ? ref[types[j]] : 0.f);
         }
         float t = tw ? tw[types[f * A + i]] : 1;
         float factor = de ? (2.f / 3.f) * w * (coeff[1] / nf) * t * t : 0;
@@ -141,7 +141,7 @@ KERNEL frame_loss(I ids, I nat, I types, F active, F tw, F fw, F energy, F force
         local = reduce(lane < warps ? panel[7][lane] : 0.f);
     if (!lane) {
         float pred = NHEADS == 1 ? local : frame[3 * b];
-        float err = pred / n - energy[f] / n;
+        float err = (pred - energy[f]) / n;
         float delta = NHEADS == 1 ? 0.f : (frame[3 * b + 1] - charge[f]) / n;
         if (de) {
             float ded = 2.f * w * (coeff[0] / ne) * err / n;
